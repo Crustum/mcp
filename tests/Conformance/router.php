@@ -10,17 +10,33 @@ declare(strict_types=1);
 $base = dirname(__DIR__, 2);
 
 require_once $base . '/vendor/autoload.php';
+require_once $base . '/vendor/cakephp/cakephp/src/functions.php';
 
+use Cake\Cache\Cache;
 use Cake\Core\Configure;
 use Cake\Http\ServerRequest;
 use Crustum\Mcp\Server\Conformance\ConformanceServer;
 use Crustum\Mcp\Server\ContainerInvoker;
 use Crustum\Mcp\Server\Middleware\ValidateMcpHeaders;
+use Crustum\Mcp\Server\Middleware\ValidateOrigin;
 use Crustum\Mcp\Server\Transport\HttpTransport;
 use Crustum\Mcp\Support\ContainerRegistry;
 
 Configure::write('App.encoding', 'UTF-8');
 Configure::write('debug', true);
+
+$conformanceCachePath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'mcp_conformance_cache' . DIRECTORY_SEPARATOR;
+
+if (!is_dir($conformanceCachePath)) {
+    mkdir($conformanceCachePath, 0770, true);
+}
+
+Cache::setConfig('_cake_translations_', [
+    'className' => 'File',
+    'prefix' => 'mcp_conformance_translations_',
+    'path' => $conformanceCachePath,
+    'serialize' => true,
+]);
 
 $container = ContainerRegistry::getInstance();
 $container->addShared(ContainerInvoker::class, fn (): ContainerInvoker => new ContainerInvoker($container));
@@ -43,38 +59,54 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit;
 }
 
+$environment = [
+    'REQUEST_METHOD' => 'POST',
+    'CONTENT_TYPE' => $_SERVER['CONTENT_TYPE'] ?? 'application/json',
+    'HTTP_MCP_PROTOCOL_VERSION' => $_SERVER['HTTP_MCP_PROTOCOL_VERSION'] ?? '',
+    'HTTP_MCP_METHOD' => $_SERVER['HTTP_MCP_METHOD'] ?? '',
+    'HTTP_MCP_NAME' => $_SERVER['HTTP_MCP_NAME'] ?? '',
+];
+
+if (isset($_SERVER['HTTP_ORIGIN'])) {
+    $environment['HTTP_ORIGIN'] = $_SERVER['HTTP_ORIGIN'];
+}
+
 $serverRequest = new ServerRequest([
     'url' => $path,
     'input' => file_get_contents('php://input'),
-    'environment' => [
-        'REQUEST_METHOD' => 'POST',
-        'CONTENT_TYPE' => $_SERVER['CONTENT_TYPE'] ?? 'application/json',
-        'HTTP_MCP_PROTOCOL_VERSION' => $_SERVER['HTTP_MCP_PROTOCOL_VERSION'] ?? '',
-        'HTTP_MCP_METHOD' => $_SERVER['HTTP_MCP_METHOD'] ?? '',
-        'HTTP_MCP_NAME' => $_SERVER['HTTP_MCP_NAME'] ?? '',
-    ],
+    'environment' => $environment,
 ]);
 
-$middleware = new ValidateMcpHeaders();
-$validationResult = $middleware->process(
-    $serverRequest,
-    new class ($serverRequest) implements \Psr\Http\Server\RequestHandlerInterface {
-        public function __construct(
-            private \Psr\Http\Message\ServerRequestInterface $request,
-        ) {
-        }
+$containerRequest = $serverRequest;
 
-        public function handle(\Psr\Http\Message\ServerRequestInterface $request): \Psr\Http\Message\ResponseInterface
-        {
-            return (new \Cake\Http\Response())
-                ->withStatus(200)
-                ->withHeader('Content-Type', 'application/json');
-        }
-    },
-);
+$headersHandler = new class ($containerRequest) implements \Psr\Http\Server\RequestHandlerInterface {
+    public function __construct(
+        private \Psr\Http\Message\ServerRequestInterface $request,
+    ) {
+    }
 
-if ($validationResult->getStatusCode() === 400) {
-    http_response_code(400);
+    public function handle(\Psr\Http\Message\ServerRequestInterface $request): \Psr\Http\Message\ResponseInterface
+    {
+        $headersMiddleware = new ValidateMcpHeaders();
+
+        return $headersMiddleware->process(
+            $this->request,
+            new class () implements \Psr\Http\Server\RequestHandlerInterface {
+                public function handle(\Psr\Http\Message\ServerRequestInterface $request): \Psr\Http\Message\ResponseInterface
+                {
+                    return (new \Cake\Http\Response())
+                        ->withStatus(200)
+                        ->withHeader('Content-Type', 'application/json');
+                }
+            },
+        );
+    }
+};
+
+$validationResult = (new ValidateOrigin())->process($serverRequest, $headersHandler);
+
+if ($validationResult->getStatusCode() !== 200) {
+    http_response_code($validationResult->getStatusCode());
     header('Content-Type: application/json');
     echo (string) $validationResult->getBody();
     exit;

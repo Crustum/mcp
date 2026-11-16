@@ -12,6 +12,7 @@ $base = dirname(__DIR__, 2);
 require_once $base . '/vendor/autoload.php';
 
 use Crustum\Mcp\Client;
+use Crustum\Mcp\Client\Primitives\Tool;
 
 $url = $argv[1] ?? null;
 $scenario = getenv('MCP_CONFORMANCE_SCENARIO') ?: null;
@@ -43,14 +44,31 @@ try {
 
     $log(sprintf('listed %d tools', $tools->count()));
 
-    if ($scenario !== 'initialize') {
-        $tool = $tools->first();
+    $context = json_decode(getenv('MCP_CONFORMANCE_CONTEXT') ?: '{}', true) ?: [];
 
-        if ($tool !== null) {
-            $client->callTool($tool);
+    $jsonSchemaTool = $tools->filter(
+        fn(Tool $tool): bool => $tool->name === 'json_schema_2020_12_tool'
+    )->first();
 
-            $log(sprintf('called tool %s', $tool->name));
-        }
+    $calls = match (true) {
+        isset($context['toolCalls']) => $context['toolCalls'],
+        $scenario === 'tools_call' => [['name' => 'add_numbers', 'arguments' => ['a' => 1, 'b' => 2]]],
+        $scenario === 'json-schema-2020-12-preservation' => [[
+            'name' => 'json_schema_echo',
+            'arguments' => ['schema' => $jsonSchemaTool instanceof Tool ? $jsonSchemaTool->inputSchema : null],
+        ]],
+        $scenario === 'initialize' || $tools->isEmpty() => [],
+        default => [['name' => $tools->first()->name, 'arguments' => []]],
+    };
+
+    foreach ($calls as $call) {
+        $tool = $tools->filter(
+            fn(Tool $tool): bool => $tool->name === $call['name']
+        )->first();
+
+        $client->callTool($tool ?? $call['name'], $call['arguments'] ?? []);
+
+        $log(sprintf('called tool %s', $call['name']));
     }
 
     $client->disconnect();

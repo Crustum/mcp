@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Crustum\Mcp\Server\Methods;
 
 use Cake\Utility\Hash;
+use Cake\Validation\Validator;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Server;
 use Crustum\Mcp\Server\Completions\CompletionResponse;
@@ -52,6 +53,59 @@ class CompletionComplete implements Method
                 -32602,
                 $request->id,
             );
+        }
+
+        $refValidator = new Validator();
+        $refValidator
+            ->add('name', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The ref.name field must be a string.',
+            ])
+            ->allowEmptyString('name')
+            ->add('uri', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The ref.uri field must be a string.',
+            ])
+            ->allowEmptyString('uri');
+
+        $argumentValidator = new Validator();
+        $argumentValidator
+            ->add('name', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The argument.name field must be a string.',
+            ])
+            ->allowEmptyString('name')
+            ->add('value', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The argument.value field must be a string.',
+            ]);
+
+        $contextValidator = new Validator();
+        $contextValidator
+            ->array('arguments', 'The context.arguments field must be an array.')
+            ->allowEmptyArray('arguments');
+
+        $validator = new Validator();
+        $validator
+            ->addNested('ref', $refValidator, 'The ref field must be an array.')
+            ->allowEmptyArray('ref')
+            ->addNested('argument', $argumentValidator, 'The argument field must be an array.')
+            ->allowEmptyArray('argument')
+            ->addNested('context', $contextValidator, 'The context field must be an array.')
+            ->allowEmptyArray('context');
+
+        $request->validate($validator);
+
+        $contextArguments = Hash::get($request->get('context') ?? [], 'arguments', []);
+
+        foreach ($contextArguments as $key => $value) {
+            if (!is_string($value)) {
+                throw new JsonRpcException(
+                    "The context.arguments.{$key} field must be a string.",
+                    -32602,
+                    $request->id,
+                );
+            }
         }
 
         try {

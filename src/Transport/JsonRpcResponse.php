@@ -95,9 +95,10 @@ class JsonRpcResponse implements Arrayable
      *
      * @param int $options JSON encode options
      * @return string
+     * @throws \JsonException
      */
     public function toJson(int $options = 0): string
     {
-        return json_encode($this->toArray(), $options | JSON_UNESCAPED_UNICODE) ?: '';
+        return json_encode($this->toArray(), $options | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     }
 }

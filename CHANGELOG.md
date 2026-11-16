@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0]
+
+### Added
+
+- Origin validation for MCP web routes: the new `ValidateOrigin` middleware
+  rejects requests carrying a disallowed `Origin` header with a 403
+  (`-32600`). Allowed origins are the application URL (via `ServerUrl`) plus
+  the new `Mcp.allowed_origins` config key; loopback origins (`localhost`,
+  `127.0.0.1`, `[::1]`) are always allowed and `"*"` allows every origin.
+  The middleware is registered as `validateOrigin` in `Mcp.Middleware`, so it
+  covers POST routes as well as GET/DELETE `405` routes.
+- `JsonRpcRequest::validate()` validates method parameters with a CakePHP
+  validator and converts failures into `-32602` Invalid params responses
+  carrying the request id.
+
+### Fixed
+
+- Header mismatch messages no longer leak raw bytes: header values that are
+  not printable (invalid UTF-8, control characters) are rendered with the
+  base64 sentinel encoding, and the legacy unsupported-version `requested`
+  value is encoded the same way.
+- The HTTP client transport no longer follows redirects: a `3xx` response
+  resets the transport and throws `TransportException` instead of following
+  the `Location` target (including on session termination).
+- Malformed requests now return JSON-RPC errors instead of 500s: a body that
+  is not a JSON object answers `-32600` Invalid Request, wrongly-typed method
+  params (tool name, prompt name, resource URI, cursor, `per_page`, completion
+  shapes) answer `-32602` Invalid params, and a result that cannot be JSON
+  encoded is reported and answered with `-32603` (dropped silently for id-less
+  streamed notifications).
+- Unknown methods — including the legacy `initialize` and `ping` lifecycle
+  methods on stateless (meta-carrying) requests — answer 404 method-not-found
+  instead of being dispatched.
+- Mirrored header values with surrounding whitespace are accepted, and a
+  stateless request that sends a current protocol version header without
+  protocol metadata answers `-32602` instead of falling through to version
+  negotiation.
+- `resources/read` failures include the requested `uri` in the error data
+  when a non-empty URI was given.
+
 ## [1.2.0]
 
 ### Added

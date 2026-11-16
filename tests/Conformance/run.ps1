@@ -26,7 +26,7 @@ param(
 
     [string]$Revision = '2026-07-28',
 
-    [string]$ConformancePackage = '@modelcontextprotocol/conformance@alpha'
+    [string]$ConformancePackage = '@modelcontextprotocol/conformance@0.2.0-alpha.12'
 )
 
 Set-StrictMode -Version Latest

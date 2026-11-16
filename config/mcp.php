@@ -6,6 +6,7 @@ use Crustum\Mcp\Server\Middleware\AddWwwAuthenticateHeader;
 use Crustum\Mcp\Server\Middleware\ReorderJsonAccept;
 use Crustum\Mcp\Server\Middleware\TesseraOAuthMiddleware;
 use Crustum\Mcp\Server\Middleware\ValidateMcpHeaders;
+use Crustum\Mcp\Server\Middleware\ValidateOrigin;
 
 /**
  * MCP Plugin Configuration
@@ -22,6 +23,9 @@ return [
         'Middleware' => [
             'bodyParser' => [
                 'class' => BodyParserMiddleware::class,
+            ],
+            'validateOrigin' => [
+                'class' => ValidateOrigin::class,
             ],
             'reorderJsonAccept' => [
                 'class' => ReorderJsonAccept::class,
@@ -42,6 +46,16 @@ return [
         'local' => [
         ],
         'base_url' => null,
+        /**
+         * Allowed request origins for MCP web routes.
+         *
+         * Requests carrying an `Origin` header that does not match the
+         * application URL or one of these origins are rejected with a 403.
+         * Loopback origins (`localhost`, `127.0.0.1`, `[::1]`) are always
+         * allowed. An `"*"` entry allows every origin.
+         */
+        'allowed_origins' => [
+        ],
         /**
          * These domains are the domains that OAuth clients are permitted to use
          * for redirect URIs. Each domain should be specified with its scheme

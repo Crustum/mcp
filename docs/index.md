@@ -1992,6 +1992,30 @@ The OAuth authorize and device pages send `X-Frame-Options: DENY` plus `frame-an
 
 OAuth 2.1 is the documented authentication mechanism in the Model Context Protocol specification, and is the most widely supported among MCP clients. Prefer OAuth when your clients support it.
 
+<a name="rate-limiting-oauth-routes"></a>
+#### Rate Limiting OAuth Routes
+
+As expected by the MCP specification and RFC 7591, the dynamic client registration route registered by `Registrar::oauthRoutes()` is publicly accessible, allowing any MCP client to register itself without authentication. Since each registration creates a new OAuth client in your database, you should protect these routes using rate limiting that fits your application's traffic. You may do so by registering the routes within a route scope that applies your host application's `throttle` middleware:
+
+```php
+use Cake\Routing\RouteBuilder;
+use Crustum\Mcp\Server\Registrar;
+
+/** @var \Cake\Routing\RouteBuilder $routes */
+$registrar = Registrar::getInstance();
+
+$routes->scope('/', function (RouteBuilder $builder) use ($registrar): void {
+    $builder->applyMiddleware('throttle');
+    $registrar->oauthRoutes($builder);
+});
+```
+
+If your MCP clients do not need to register themselves dynamically, you may disable the client registration route entirely by passing `false` to the `registration` argument:
+
+```php
+$registrar->oauthRoutes($routes, registration: false);
+```
+
 <a name="token-authentication"></a>
 ### Token Authentication
 
@@ -2071,6 +2095,8 @@ public function handle(Request $request): Response
 ```
 
 Throwing authentication or authorization exceptions from handlers is also supported: unauthenticated and forbidden failures are mapped to MCP error responses by the server.
+
+For guidance on securing MCP clients and servers, see the MCP [Security Best Practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices).
 
 <a name="client"></a>
 ## MCP Client
@@ -2528,6 +2554,51 @@ $response->assertStructuredContent([
     'temperature' => 72,
 ]);
 ```
+
+For tools that return [structured content](#structured-responses), you may assert counts, values at specific paths, and the structure of the response:
+
+```php
+$response
+    ->assertStructuredContentCount(2, 'data')
+    ->assertStructuredContentPath('data.0.location', 'New York City')
+    ->assertStructuredContentPaths([
+        'data.0.temperature' => 72,
+        'data.1.temperature' => 68,
+    ])
+    ->assertStructuredContentStructure([
+        'data' => [
+            '*' => ['location', 'temperature'],
+        ],
+    ]);
+```
+
+Paths support "dot" notation. The `assertStructuredContentPath` method also accepts a closure to determine if the value passes a given truth test:
+
+```php
+$response->assertStructuredContentPath('data.0.temperature', fn (int $temperature): bool => $temperature > 70);
+```
+
+The following structured content assertions are available:
+
+| Method | Description |
+| --- | --- |
+| `assertExactStructuredContent($data)` | Assert that the structured content matches the given array exactly. |
+| `assertSimilarStructuredContent($data)` | Assert that the structured content matches the given array, ignoring order. |
+| `assertStructuredContentCount($count, $key = null)` | Assert the number of items, optionally at a given key. |
+| `assertStructuredContentPath($path, $expect)` | Assert the value at a given path. |
+| `assertStructuredContentPaths($paths)` | Assert multiple path / value pairs. |
+| `assertStructuredContentPathCanonicalizing($path, $expect)` | Assert the values at a given path, ignoring order. |
+| `assertStructuredContentPathsCanonicalizing($paths)` | Assert multiple path / value pairs, ignoring order. |
+| `assertStructuredContentFragment($data)` | Assert that a fragment appears anywhere in the structured content. |
+| `assertStructuredContentFragments($data)` | Assert that each given fragment appears in the structured content. |
+| `assertStructuredContentMissing($data)` | Assert that a fragment does not appear in the structured content. |
+| `assertStructuredContentMissingExact($data)` | Assert that an exact fragment does not appear in the structured content. |
+| `assertStructuredContentMissingPath($path)` | Assert that a path does not exist. |
+| `assertStructuredContentMissingPaths($paths)` | Assert that multiple paths do not exist. |
+| `assertStructuredContentStructure($structure)` | Assert that the given keys exist, allowing additional keys. |
+| `assertExactStructuredContentStructure($structure)` | Assert that only the given keys exist. |
+| `assertStructuredContentIsArray($key = null)` | Assert that the structured content, optionally at a given key, is a JSON array. |
+| `assertStructuredContentIsObject($key = null)` | Assert that the structured content, optionally at a given key, is a JSON object. |
 
 You may assert that notifications were sent using the `assertSentNotification` and `assertNotificationCount` methods:
 

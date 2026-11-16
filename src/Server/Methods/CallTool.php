@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Server\Methods;
 
+use Cake\Validation\Validator;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Server\Contracts\Errable;
 use Crustum\Mcp\Server\Contracts\Method;
@@ -23,6 +24,16 @@ class CallTool implements Errable, Method
      */
     public function handle(JsonRpcRequest $request, ServerContext $context): Generator|JsonRpcResponse
     {
+        $validator = new Validator();
+        $validator
+            ->add('name', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The name field must be a string.',
+            ])
+            ->allowEmptyString('name');
+
+        $request->validate($validator);
+
         if (is_null($request->get('name'))) {
             throw new JsonRpcException(
                 'Missing [name] parameter.',

@@ -83,6 +83,23 @@ class ValidateMcpHeaders implements MiddlewareInterface
             return null;
         }
 
+        if (in_array($version, ProtocolVersion::serverSupported(), true)) {
+            $response = (new Response())
+                ->withStatus(400)
+                ->withHeader('Content-Type', 'application/json');
+
+            $response->getBody()->write((string)json_encode([
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'error' => [
+                    'code' => ErrorCode::INVALID_PARAMS->value,
+                    'message' => 'Invalid params: The request [_meta] is missing the required [io.modelcontextprotocol/protocolVersion] member.',
+                ],
+            ]));
+
+            return $response;
+        }
+
         $response = (new Response())
             ->withStatus(400)
             ->withHeader('Content-Type', 'application/json');
@@ -95,7 +112,7 @@ class ValidateMcpHeaders implements MiddlewareInterface
                 'message' => 'Unsupported protocol version',
                 'data' => [
                     'supported' => ProtocolVersion::initializeSupported(),
-                    'requested' => $version,
+                    'requested' => $this->printable(new HeaderValue($version)),
                 ],
             ],
         ]));
@@ -140,7 +157,7 @@ class ValidateMcpHeaders implements MiddlewareInterface
      */
     protected function mismatch(ServerRequestInterface $request, RequestHeader $header, mixed $expected, bool $required): ?string
     {
-        $value = $request->getHeaderLine($header->value);
+        $value = trim($request->getHeaderLine($header->value), " \t");
 
         if ($value === '') {
             return $required ? "Header mismatch: The [{$header->value}] header is required." : null;
@@ -154,6 +171,17 @@ class ValidateMcpHeaders implements MiddlewareInterface
             return null;
         }
 
-        return "Header mismatch: The [{$header->value}] header value [{$headerValue->value}] does not match the request body value [{$expected}].";
+        return "Header mismatch: The [{$header->value}] header value [{$this->printable($headerValue)}] does not match the request body value [{$expected}].";
+    }
+
+    /**
+     * Render a header value for mismatch messages without leaking raw bytes.
+     *
+     * @param \Crustum\Mcp\Transport\HeaderValue $value Decoded header value
+     * @return string
+     */
+    protected function printable(HeaderValue $value): string
+    {
+        return preg_match('/\A\P{Cc}*\z/u', $value->value) === 1 ? $value->value : (string)$value;
     }
 }

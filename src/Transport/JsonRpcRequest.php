@@ -3,11 +3,15 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Transport;
 
+use Cake\Validation\Validator;
 use Crustum\Mcp\Contracts\Arrayable;
+use Crustum\Mcp\Enums\ErrorCode;
 use Crustum\Mcp\Enums\MetaKey;
 use Crustum\Mcp\Enums\RequestHeader;
 use Crustum\Mcp\Exception\JsonRpcException;
+use Crustum\Mcp\Exception\ValidationException;
 use Crustum\Mcp\Request;
+use Crustum\Mcp\Support\ValidationMessages;
 
 /**
  * JSON-RPC request message.
@@ -97,6 +101,26 @@ class JsonRpcRequest implements Arrayable
     public function get(string $key, mixed $default = null): mixed
     {
         return $this->params[$key] ?? $default;
+    }
+
+    /**
+     * Validate request parameters with a CakePHP validator.
+     *
+     * @param \Cake\Validation\Validator $validator Parameter validator
+     * @return array<string, mixed> Validated parameters
+     * @throws \Crustum\Mcp\Exception\JsonRpcException
+     */
+    public function validate(Validator $validator): array
+    {
+        try {
+            return ValidationMessages::validate($this->params, $validator);
+        } catch (ValidationException $validationException) {
+            throw new JsonRpcException(
+                ValidationMessages::from($validationException),
+                ErrorCode::INVALID_PARAMS->value,
+                $this->id,
+            );
+        }
     }
 
     /**
@@ -225,9 +249,10 @@ class JsonRpcRequest implements Arrayable
      *
      * @param int $options JSON encode options
      * @return string
+     * @throws \JsonException
      */
     public function toJson(int $options = 0): string
     {
-        return json_encode($this->toArray(), $options | JSON_UNESCAPED_UNICODE) ?: '';
+        return json_encode($this->toArray(), $options | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
     }
 }

@@ -187,11 +187,13 @@ class Registrar
             $uri,
         );
 
-        if (Configure::read('Mcp.require_web_auth_middleware')) {
+        $requireWeb = Configure::read('Mcp.require_web_auth_middleware');
+
+        if ($requireWeb) {
             throw new RuntimeException($message);
         }
 
-        if (Configure::read('debug')) {
+        if (Configure::read('debug') && $requireWeb !== false) {
             OAuthDebugLog::warning($message);
         }
     }

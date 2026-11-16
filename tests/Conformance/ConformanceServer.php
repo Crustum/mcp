@@ -13,11 +13,15 @@ use Crustum\Mcp\Server\Conformance\Resources\StaticTextResource;
 use Crustum\Mcp\Server\Conformance\Resources\TemplateResource;
 use Crustum\Mcp\Server\Conformance\Resources\WatchedResource;
 use Crustum\Mcp\Server\Conformance\Tools\AudioContentTool;
+use Crustum\Mcp\Server\Conformance\Tools\CustomHeaderTool;
 use Crustum\Mcp\Server\Conformance\Tools\EmbeddedResourceTool;
 use Crustum\Mcp\Server\Conformance\Tools\ErrorHandlingTool;
 use Crustum\Mcp\Server\Conformance\Tools\ImageContentTool;
+use Crustum\Mcp\Server\Conformance\Tools\JsonSchema202012Tool;
+use Crustum\Mcp\Server\Conformance\Tools\LoggingTool;
 use Crustum\Mcp\Server\Conformance\Tools\MultipleContentTypesTool;
 use Crustum\Mcp\Server\Conformance\Tools\SimpleTextTool;
+use Crustum\Mcp\Server\Conformance\Tools\StreamingElicitationTool;
 
 class ConformanceServer extends Server
 {
@@ -38,6 +42,10 @@ class ConformanceServer extends Server
         EmbeddedResourceTool::class,
         MultipleContentTypesTool::class,
         ErrorHandlingTool::class,
+        JsonSchema202012Tool::class,
+        CustomHeaderTool::class,
+        LoggingTool::class,
+        StreamingElicitationTool::class,
     ];
 
     public array $resources = [
@@ -53,4 +61,9 @@ class ConformanceServer extends Server
         PromptWithEmbeddedResource::class,
         PromptWithImage::class,
     ];
+
+    protected function boot(): void
+    {
+        $this->addCapability(self::CAPABILITY_COMPLETIONS);
+    }
 }

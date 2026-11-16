@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Server\Methods;
 
+use Cake\Validation\Validator;
 use Crustum\Mcp\Enums\ErrorCode;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Response;
@@ -37,6 +38,16 @@ class ReadResource implements Method
      */
     public function handle(JsonRpcRequest $request, ServerContext $context): Generator|JsonRpcResponse
     {
+        $validator = new Validator();
+        $validator
+            ->add('uri', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The uri field must be a string.',
+            ])
+            ->allowEmptyString('uri');
+
+        $request->validate($validator);
+
         $uri = $request->get('uri');
 
         try {
@@ -46,6 +57,7 @@ class ReadResource implements Method
                 $invalidArgumentException->getMessage(),
                 ErrorCode::INVALID_PARAMS->value,
                 $request->id,
+                is_string($uri) && $uri !== '' ? ['uri' => $uri] : null,
             );
         }
 

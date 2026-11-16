@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Crustum\Mcp;
 
 use Cake\Core\Configure;
+use Cake\Log\Log;
 use Crustum\Mcp\Enums\ErrorCode;
 use Crustum\Mcp\Enums\Extension;
 use Crustum\Mcp\Enums\MetaKey;
@@ -41,6 +42,7 @@ use Crustum\Mcp\Transport\JsonRpcNotification;
 use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 use InvalidArgumentException;
+use JsonException;
 use Throwable;
 
 /**
@@ -248,7 +250,11 @@ abstract class Server
                 throw new JsonRpcException('Parse error: Invalid JSON was received by the server.', ErrorCode::PARSE_ERROR->value);
             }
 
-            $request = is_array($jsonRequest) && array_key_exists('id', $jsonRequest)
+            if (!is_array($jsonRequest) || ($jsonRequest !== [] && array_is_list($jsonRequest))) {
+                throw new JsonRpcException('Invalid Request: The request must be a JSON object.', ErrorCode::INVALID_REQUEST->value);
+            }
+
+            $request = array_key_exists('id', $jsonRequest)
                 ? JsonRpcRequest::from($jsonRequest)
                 : JsonRpcNotification::from($jsonRequest);
 
@@ -262,7 +268,7 @@ abstract class Server
                 $this->validateProtocolMeta($request, $context);
             }
 
-            if (!isset($this->methods[$request->method])) {
+            if (!$this->implementsMethod($request)) {
                 throw new JsonRpcException(
                     "The method [{$request->method}] was not found.",
                     ErrorCode::METHOD_NOT_FOUND->value,
@@ -312,6 +318,26 @@ abstract class Server
             resources: $this->resources,
             prompts: $this->prompts,
         );
+    }
+
+    /**
+     * Determine whether the server implements a JSON-RPC method for a request.
+     *
+     * The legacy lifecycle methods are only served to legacy clients; modern
+     * stateless requests addressing them answer with method-not-found.
+     *
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
+     * @return bool
+     */
+    protected function implementsMethod(JsonRpcRequest $request): bool
+    {
+        $handler = $this->methods[$request->method] ?? null;
+
+        if ($handler === null) {
+            return false;
+        }
+
+        return $request->isLegacy() || !in_array($handler, [Initialize::class, Ping::class], true);
     }
 
     /**
@@ -413,7 +439,23 @@ abstract class Server
             ];
         }
 
-        $this->transport->send($response->toJson());
+        try {
+            $message = $response->toJson();
+        } catch (JsonException $jsonException) {
+            Log::error($jsonException->getMessage(), ['exception' => $jsonException]);
+
+            if (!array_key_exists('id', $response->content)) {
+                return;
+            }
+
+            $message = JsonRpcResponse::error(
+                $response->content['id'],
+                ErrorCode::INTERNAL_ERROR->value,
+                Configure::read('debug') ? $jsonException->getMessage() : 'Something went wrong while processing the request.',
+            )->toJson();
+        }
+
+        $this->transport->send($message);
     }
 
     /**

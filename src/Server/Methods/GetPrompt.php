@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Server\Methods;
 
+use Cake\Validation\Validator;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Response;
 use Crustum\Mcp\ResponseFactory;
@@ -33,6 +34,16 @@ class GetPrompt implements Method
      */
     public function handle(JsonRpcRequest $request, ServerContext $context): Generator|JsonRpcResponse
     {
+        $validator = new Validator();
+        $validator
+            ->add('name', 'string', [
+                'rule' => is_string(...),
+                'message' => 'The name field must be a string.',
+            ])
+            ->allowEmptyString('name');
+
+        $request->validate($validator);
+
         try {
             $prompt = $this->resolvePrompt($request->get('name'), $context);
         } catch (InvalidArgumentException $invalidArgumentException) {
