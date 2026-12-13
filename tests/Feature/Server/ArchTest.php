@@ -2,14 +2,14 @@
 declare(strict_types=1);
 
 use Cake\Command\Command;
-use Crustum\Mcp\Command\McpAppResourceCommand;
-use Crustum\Mcp\Command\McpBakeCommand;
+use Crustum\Mcp\Command\Bake\McpAppResourceCommand;
+use Crustum\Mcp\Command\Bake\McpPromptCommand;
+use Crustum\Mcp\Command\Bake\McpResourceCommand;
+use Crustum\Mcp\Command\Bake\McpServerCommand;
+use Crustum\Mcp\Command\Bake\McpToolCommand;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
 use Crustum\Mcp\Command\McpInspectorCommand;
-use Crustum\Mcp\Command\McpPromptCommand;
-use Crustum\Mcp\Command\McpResourceCommand;
-use Crustum\Mcp\Command\McpServerCommand;
 use Crustum\Mcp\Command\McpStartCommand;
-use Crustum\Mcp\Command\McpToolCommand;
 use Crustum\Mcp\Server\Contracts\Annotation as AnnotationContract;
 use Crustum\Mcp\Server\Contracts\Method;
 use Crustum\Mcp\Server\Testing\TestResponse;

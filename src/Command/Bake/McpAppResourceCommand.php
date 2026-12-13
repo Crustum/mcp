@@ -1,11 +1,12 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
 use Bake\Utility\TemplateRenderer;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
 use Crustum\Mcp\Support\Str;
 use Override;
 

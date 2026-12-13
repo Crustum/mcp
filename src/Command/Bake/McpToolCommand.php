@@ -1,19 +1,23 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
+use Cake\Console\Arguments;
+use Cake\Console\ConsoleIo;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
+use Crustum\Mcp\Support\Str;
 use Override;
 
 /**
- * Bake command for MCP resource classes.
+ * Bake command for MCP tool classes.
  *
  * Usage:
  * ```
- * bin/cake bake mcp_resource ExampleResource
+ * bin/cake bake mcp_tool ExampleTool
  * ```
  */
-class McpResourceCommand extends McpBakeCommand
+class McpToolCommand extends McpBakeCommand
 {
     /**
      * @inheritDoc
@@ -21,7 +25,7 @@ class McpResourceCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_resource';
+        return 'bake mcp_tool';
     }
 
     /**
@@ -30,7 +34,7 @@ class McpResourceCommand extends McpBakeCommand
     #[Override]
     public static function getDescription(): string
     {
-        return 'Bake an MCP resource class';
+        return 'Bake an MCP tool class';
     }
 
     /**
@@ -38,7 +42,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_resource';
+        return 'mcp_tool';
     }
 
     /**
@@ -46,7 +50,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function pathFragment(): string
     {
-        return 'Mcp/Resources/';
+        return 'Mcp/Tools/';
     }
 
     /**
@@ -54,7 +58,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function namespaceSuffix(): string
     {
-        return 'Mcp\\Resources';
+        return 'Mcp\\Tools';
     }
 
     /**
@@ -62,7 +66,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function templateName(): string
     {
-        return 'resource';
+        return 'tool';
     }
 
     /**
@@ -70,6 +74,17 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function typeLabel(): string
     {
-        return 'resource';
+        return 'tool';
+    }
+
+    /**
+     * @inheritDoc
+     */
+    #[Override]
+    protected function templateVariables(string $name, Arguments $args, ConsoleIo $io): array
+    {
+        return [
+            'title' => Str::headline($name),
+        ];
     }
 }

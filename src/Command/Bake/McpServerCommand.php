@@ -1,22 +1,22 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
-use Crustum\Mcp\Support\Str;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
 use Override;
 
 /**
- * Bake command for MCP tool classes.
+ * Bake command for MCP server classes.
  *
  * Usage:
  * ```
- * bin/cake bake mcp_tool ExampleTool
+ * bin/cake bake mcp_server ExampleServer
  * ```
  */
-class McpToolCommand extends McpBakeCommand
+class McpServerCommand extends McpBakeCommand
 {
     /**
      * @inheritDoc
@@ -24,7 +24,7 @@ class McpToolCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_tool';
+        return 'bake mcp_server';
     }
 
     /**
@@ -33,7 +33,7 @@ class McpToolCommand extends McpBakeCommand
     #[Override]
     public static function getDescription(): string
     {
-        return 'Bake an MCP tool class';
+        return 'Bake an MCP server class';
     }
 
     /**
@@ -41,7 +41,7 @@ class McpToolCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_tool';
+        return 'mcp_server';
     }
 
     /**
@@ -49,7 +49,7 @@ class McpToolCommand extends McpBakeCommand
      */
     protected function pathFragment(): string
     {
-        return 'Mcp/Tools/';
+        return 'Mcp/Servers/';
     }
 
     /**
@@ -57,7 +57,7 @@ class McpToolCommand extends McpBakeCommand
      */
     protected function namespaceSuffix(): string
     {
-        return 'Mcp\\Tools';
+        return 'Mcp\\Servers';
     }
 
     /**
@@ -65,7 +65,7 @@ class McpToolCommand extends McpBakeCommand
      */
     protected function templateName(): string
     {
-        return 'tool';
+        return 'server';
     }
 
     /**
@@ -73,7 +73,7 @@ class McpToolCommand extends McpBakeCommand
      */
     protected function typeLabel(): string
     {
-        return 'tool';
+        return 'server';
     }
 
     /**
@@ -82,8 +82,10 @@ class McpToolCommand extends McpBakeCommand
     #[Override]
     protected function templateVariables(string $name, Arguments $args, ConsoleIo $io): array
     {
+        $serverDisplayName = trim((string)preg_replace('/(?<!^)([A-Z])/', ' $1', $name));
+
         return [
-            'title' => Str::headline($name),
+            'serverDisplayName' => $serverDisplayName,
         ];
     }
 }

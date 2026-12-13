@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake\Support;
 
 use Bake\Command\BakeCommand;
 use Bake\Utility\TemplateRenderer;

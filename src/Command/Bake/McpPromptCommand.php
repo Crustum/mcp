@@ -1,21 +1,20 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
-use Cake\Console\Arguments;
-use Cake\Console\ConsoleIo;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
 use Override;
 
 /**
- * Bake command for MCP server classes.
+ * Bake command for MCP prompt classes.
  *
  * Usage:
  * ```
- * bin/cake bake mcp_server ExampleServer
+ * bin/cake bake mcp_prompt ExamplePrompt
  * ```
  */
-class McpServerCommand extends McpBakeCommand
+class McpPromptCommand extends McpBakeCommand
 {
     /**
      * @inheritDoc
@@ -23,7 +22,7 @@ class McpServerCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_server';
+        return 'bake mcp_prompt';
     }
 
     /**
@@ -32,7 +31,7 @@ class McpServerCommand extends McpBakeCommand
     #[Override]
     public static function getDescription(): string
     {
-        return 'Bake an MCP server class';
+        return 'Bake an MCP prompt class';
     }
 
     /**
@@ -40,7 +39,7 @@ class McpServerCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_server';
+        return 'mcp_prompt';
     }
 
     /**
@@ -48,7 +47,7 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function pathFragment(): string
     {
-        return 'Mcp/Servers/';
+        return 'Mcp/Prompts/';
     }
 
     /**
@@ -56,7 +55,7 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function namespaceSuffix(): string
     {
-        return 'Mcp\\Servers';
+        return 'Mcp\\Prompts';
     }
 
     /**
@@ -64,7 +63,7 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function templateName(): string
     {
-        return 'server';
+        return 'prompt';
     }
 
     /**
@@ -72,19 +71,6 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function typeLabel(): string
     {
-        return 'server';
-    }
-
-    /**
-     * @inheritDoc
-     */
-    #[Override]
-    protected function templateVariables(string $name, Arguments $args, ConsoleIo $io): array
-    {
-        $serverDisplayName = trim((string)preg_replace('/(?<!^)([A-Z])/', ' $1', $name));
-
-        return [
-            'serverDisplayName' => $serverDisplayName,
-        ];
+        return 'prompt';
     }
 }
