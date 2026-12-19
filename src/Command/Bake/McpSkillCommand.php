@@ -1,11 +1,12 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
 use Bake\Utility\TemplateRenderer;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
 use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\Str;
 use Override;
@@ -42,7 +43,7 @@ class McpSkillCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_skill';
+        return McpConfig::bake('skill');
     }
 
     /**
@@ -59,7 +60,7 @@ class McpSkillCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_skill';
+        return McpConfig::bakePrefix() . '_skill';
     }
 
     /**

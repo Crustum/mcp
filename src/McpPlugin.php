@@ -12,14 +12,8 @@ use Cake\Log\Engine\FileLog;
 use Cake\Log\Log;
 use Cake\Routing\RouteBuilder;
 use Crustum\Mcp\Client\ClientManager;
-use Crustum\Mcp\Command\McpAppResourceCommand;
 use Crustum\Mcp\Command\McpInspectorCommand;
-use Crustum\Mcp\Command\McpPromptCommand;
-use Crustum\Mcp\Command\McpResourceCommand;
-use Crustum\Mcp\Command\McpServerCommand;
-use Crustum\Mcp\Command\McpSkillCommand;
 use Crustum\Mcp\Command\McpStartCommand;
-use Crustum\Mcp\Command\McpToolCommand;
 use Crustum\Mcp\Server\Audit\AuditWriter;
 use Crustum\Mcp\Server\ContainerInvoker;
 use Crustum\Mcp\Server\Middleware\AddAuthorizationFramingHeaders;
@@ -244,12 +238,6 @@ class McpPlugin extends BasePlugin
     public function console(CommandCollection $commands): CommandCollection
     {
         $commands = parent::console($commands);
-        $commands->add(McpConfig::bake('server'), McpServerCommand::class);
-        $commands->add(McpConfig::bake('tool'), McpToolCommand::class);
-        $commands->add(McpConfig::bake('prompt'), McpPromptCommand::class);
-        $commands->add(McpConfig::bake('resource'), McpResourceCommand::class);
-        $commands->add(McpConfig::bake('app_resource'), McpAppResourceCommand::class);
-        $commands->add(McpConfig::bake('skill'), McpSkillCommand::class);
         $commands->add(McpConfig::command('start'), McpStartCommand::class);
         $commands->add(McpConfig::command('inspector'), McpInspectorCommand::class);
 

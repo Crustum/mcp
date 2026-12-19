@@ -1,19 +1,21 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
+use Crustum\Mcp\Support\McpConfig;
 use Override;
 
 /**
- * Bake command for MCP prompt classes.
+ * Bake command for MCP resource classes.
  *
  * Usage:
  * ```
- * bin/cake bake mcp_prompt ExamplePrompt
+ * bin/cake bake mcp_resource ExampleResource
  * ```
  */
-class McpPromptCommand extends McpBakeCommand
+class McpResourceCommand extends McpBakeCommand
 {
     /**
      * @inheritDoc
@@ -21,7 +23,7 @@ class McpPromptCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_prompt';
+        return McpConfig::bake('resource');
     }
 
     /**
@@ -30,7 +32,7 @@ class McpPromptCommand extends McpBakeCommand
     #[Override]
     public static function getDescription(): string
     {
-        return 'Bake an MCP prompt class';
+        return 'Bake an MCP resource class';
     }
 
     /**
@@ -38,7 +40,7 @@ class McpPromptCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_prompt';
+        return McpConfig::bakePrefix() . '_resource';
     }
 
     /**
@@ -46,7 +48,7 @@ class McpPromptCommand extends McpBakeCommand
      */
     protected function pathFragment(): string
     {
-        return 'Mcp/Prompts/';
+        return 'Mcp/Resources/';
     }
 
     /**
@@ -54,7 +56,7 @@ class McpPromptCommand extends McpBakeCommand
      */
     protected function namespaceSuffix(): string
     {
-        return 'Mcp\\Prompts';
+        return 'Mcp\\Resources';
     }
 
     /**
@@ -62,7 +64,7 @@ class McpPromptCommand extends McpBakeCommand
      */
     protected function templateName(): string
     {
-        return 'prompt';
+        return 'resource';
     }
 
     /**
@@ -70,6 +72,6 @@ class McpPromptCommand extends McpBakeCommand
      */
     protected function typeLabel(): string
     {
-        return 'prompt';
+        return 'resource';
     }
 }
