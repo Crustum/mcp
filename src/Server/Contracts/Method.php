@@ -18,6 +18,7 @@ interface Method
      * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
      * @param \Crustum\Mcp\Server\ServerContext $context Server context
      * @return \Crustum\Mcp\Transport\JsonRpcResponse|iterable<\Crustum\Mcp\Transport\JsonRpcResponse>
+     * @throws \Crustum\Mcp\Exception\InputRequiredException When the handler needs additional client input
      */
     public function handle(JsonRpcRequest $request, ServerContext $context): JsonRpcResponse|iterable;
 }

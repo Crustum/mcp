@@ -4,10 +4,12 @@ declare(strict_types=1);
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Request;
 use Crustum\Mcp\Response;
+use Crustum\Mcp\ResponseFactory;
 use Crustum\Mcp\Schema\Implementation;
 use Crustum\Mcp\Server\Methods\GetPrompt;
 use Crustum\Mcp\Server\Prompt;
 use Crustum\Mcp\Server\ServerContext;
+use Crustum\Mcp\Test\Fixtures\GreetUserPrompt;
 use Crustum\Mcp\Test\Fixtures\PromptWithResultMetaPrompt;
 use Crustum\Mcp\Test\Fixtures\ReviewMyCodePrompt;
 use Crustum\Mcp\Test\Fixtures\TellMeHiPrompt;
@@ -379,4 +381,146 @@ it('returns plain message in prompt error when APP_DEBUG is false', function ():
         expect($jsonRpcException->getCode())->toBe(-32603)
             ->and($jsonRpcException->getMessage())->toBe('An internal server error occurred.');
     }
+});
+
+it('rejects a wrongly typed name parameter', function (mixed $name): void {
+    $context = new ServerContext(
+        supportedProtocolVersions: ['2025-03-26'],
+        serverCapabilities: [],
+        implementation: new Implementation('Test Server', '1.0.0'),
+        instructions: 'Test instructions',
+        maxPaginationLength: 50,
+        defaultPaginationLength: 10,
+        tools: [],
+        resources: [],
+        prompts: [],
+    );
+
+    expect(fn(): mixed => (new GetPrompt())->handle(new JsonRpcRequest(1, 'prompts/get', ['name' => $name]), $context))
+        ->toThrow(JsonRpcException::class, 'The name field must be a string.');
+})->with([
+    'array' => [['x']],
+    'int' => [1],
+]);
+
+it('returns embedded resources in prompt messages', function (): void {
+    $prompt = new class extends Prompt
+    {
+        protected string $description = 'Summarize the standup notes';
+
+        public function handle(Request $request): ResponseFactory
+        {
+            return Response::make([
+                Response::text('Summarize these notes.'),
+                Response::text('# Standup')->asResource('file:///notes/standup.md', 'text/markdown'),
+            ]);
+        }
+    };
+
+    $promptClass = $prompt::class;
+    $this->instance($promptClass, $prompt);
+
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'prompts/get',
+        'params' => ['name' => $prompt->name(), 'arguments' => []],
+    ]);
+
+    $context = new ServerContext(
+        supportedProtocolVersions: ['2025-03-26'],
+        serverCapabilities: [],
+        implementation: new Implementation('Test Server', '1.0.0'),
+        instructions: '',
+        maxPaginationLength: 50,
+        defaultPaginationLength: 10,
+        tools: [],
+        resources: [],
+        prompts: [$promptClass],
+    );
+
+    $payload = (new GetPrompt)->handle($request, $context)->toArray();
+
+    expect($payload['result']['messages'])->toEqual([
+        [
+            'role' => 'user',
+            'content' => ['type' => 'text', 'text' => 'Summarize these notes.'],
+        ],
+        [
+            'role' => 'user',
+            'content' => [
+                'type' => 'resource',
+                'resource' => [
+                    'uri' => 'file:///notes/standup.md',
+                    'mimeType' => 'text/markdown',
+                    'text' => '# Standup',
+                ],
+            ],
+        ],
+    ]);
+});
+
+it('rejects a prompt request that is missing a required argument', function (array $arguments): void {
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'prompts/get',
+        'params' => [
+            'name' => 'greet-user-prompt',
+            'arguments' => $arguments,
+        ],
+    ]);
+
+    $context = new ServerContext(
+        supportedProtocolVersions: ['2025-03-26'],
+        serverCapabilities: [],
+        implementation: new Implementation('Test Server', '1.0.0'),
+        instructions: 'Test instructions',
+        maxPaginationLength: 50,
+        defaultPaginationLength: 10,
+        tools: [],
+        resources: [],
+        prompts: [GreetUserPrompt::class],
+    );
+
+    try {
+        (new GetPrompt())->handle($request, $context);
+
+        $this->fail('Expected a JsonRpcException to be thrown.');
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->getCode())->toBe(-32602)
+            ->and($jsonRpcException->getMessage())->toBe('Missing required arguments [name] for prompt [greet-user-prompt].');
+    }
+})->with([
+    'no arguments' => [[]],
+    'only optional arguments' => [['tone' => 'casual']],
+    'null value' => [['name' => null]],
+]);
+
+it('passes a prompt request that includes every required argument', function (): void {
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'prompts/get',
+        'params' => [
+            'name' => 'greet-user-prompt',
+            'arguments' => ['name' => 'Taylor'],
+        ],
+    ]);
+
+    $context = new ServerContext(
+        supportedProtocolVersions: ['2025-03-26'],
+        serverCapabilities: [],
+        implementation: new Implementation('Test Server', '1.0.0'),
+        instructions: 'Test instructions',
+        maxPaginationLength: 50,
+        defaultPaginationLength: 10,
+        tools: [],
+        resources: [],
+        prompts: [GreetUserPrompt::class],
+    );
+
+    $payload = (new GetPrompt())->handle($request, $context)->toArray();
+
+    expect($payload['result']['messages'][0]['content']['text'])->toBe('Say hello to the user.');
 });

@@ -59,6 +59,18 @@ class MirroredParameter
     }
 
     /**
+     * Determine whether a header value matches a body value.
+     *
+     * @param string $header Header value
+     * @param mixed $value Body value
+     * @return bool
+     */
+    public function matches(string $header, mixed $value): bool
+    {
+        return $this->type->matches($header, $value);
+    }
+
+    /**
      * Build the header value for the given arguments.
      *
      * @param array<string, mixed> $arguments Tool arguments

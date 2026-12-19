@@ -2,8 +2,14 @@
 declare(strict_types=1);
 
 use Crustum\Mcp\Enum\CacheScope;
+use Crustum\Mcp\Enum\MetaKey;
+use Crustum\Mcp\Request;
+use Crustum\Mcp\Response;
 use Crustum\Mcp\Server;
 use Crustum\Mcp\Server\Attributes\Cacheable;
+use Crustum\Mcp\Server\Contracts\Transport;
+use Crustum\Mcp\Server\Resource;
+use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Test\Fixtures\ArrayTransport;
 use Crustum\Mcp\Test\Fixtures\CacheableResource;
 use Crustum\Mcp\Test\Fixtures\ExampleServer;
@@ -55,7 +61,11 @@ it('leaves caching hints off a result that is not cacheable', function (): void 
     expect($result)->not->toHaveKey('cacheScope');
 });
 
-it('leaves caching hints off a request retried with input responses', function (array $params): void {
+it('leaves caching hints off a request retried with input responses', function (string $case): void {
+    $params = $case === 'inputResponses'
+        ? ['inputResponses' => ['login' => ['action' => 'accept']]]
+        : ['requestState' => cacheStateFor('resources/read', ['uri' => 'file://resources/last-log-line-resource'])];
+
     $result = cacheTestResultFor([
         'jsonrpc' => '2.0',
         'id' => 1,
@@ -69,10 +79,44 @@ it('leaves caching hints off a request retried with input responses', function (
 
     expect($result)->not->toHaveKey('ttlMs');
     expect($result)->not->toHaveKey('cacheScope');
-})->with([
-    'inputResponses' => [['inputResponses' => ['login' => ['action' => 'accept']]]],
-    'requestState' => [['requestState' => 'eyJ...']],
-]);
+})->with(['inputResponses', 'requestState']);
+
+it('leaves caching hints off an input required result', function (): void {
+    $resource = new class extends Resource
+    {
+        protected string $uri = 'file://resources/eliciting-resource';
+
+        public function handle(Request $request): Response
+        {
+            return Response::text((string)$request->ask('Pick a locale', ['type' => 'object', 'properties' => ['locale' => ['type' => 'string']]])->get('locale'));
+        }
+    };
+
+    $result = cacheTestResultFor([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'resources/read',
+        'params' => [
+            '_meta' => [
+                ...protocolMeta(),
+                MetaKey::CLIENT_CAPABILITIES->value => ['elicitation' => []],
+            ],
+            'uri' => 'file://resources/eliciting-resource',
+        ],
+    ], fn(ArrayTransport $transport): Server => new class($transport, $resource) extends ExampleServer
+    {
+        public function __construct(Transport $transport, Resource $resource)
+        {
+            parent::__construct($transport);
+
+            $this->resources = [$resource];
+        }
+    })['result'];
+
+    expect($result['resultType'])->toBe('input_required')
+        ->and($result)->not->toHaveKey('ttlMs')
+        ->and($result)->not->toHaveKey('cacheScope');
+});
 
 it('uses the hint the server attribute declares', function (): void {
     $result = cacheTestResultFor(listToolsMessage(), fn(ArrayTransport $transport): Server => new #[Cacheable(ttlMs: 300000, scope: CacheScope::Public)] class ($transport) extends ExampleServer {
@@ -138,3 +182,15 @@ it('returns tools in the same order on every request', function (): void {
 
     expect($names())->toBe($names())->and($names())->not->toBeEmpty();
 });
+
+/**
+ * Seal a request state for the given method and params.
+ *
+ * @param string $method JSON-RPC method
+ * @param array<string, mixed> $params Request params
+ * @return string
+ */
+function cacheStateFor(string $method, array $params): string
+{
+    return (new JsonRpcRequest(id: 1, method: $method, params: $params))->forServer(ExampleServer::class)->encodeRequestState([]);
+}

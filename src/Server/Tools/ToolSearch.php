@@ -4,12 +4,19 @@ declare(strict_types=1);
 namespace Crustum\Mcp\Server\Tools;
 
 use Cake\Collection\Collection;
-use Cake\Core\Configure;
+use Crustum\Mcp\Enum\ErrorCode;
+use Crustum\Mcp\Enum\MetaKey;
+use Crustum\Mcp\Exception\InputRequiredException;
+use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Request;
 use Crustum\Mcp\Response;
+use Crustum\Mcp\Server\Authorization\AllowAllToolAuthorizer;
+use Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface;
+use Crustum\Mcp\Server\Authorization\ToolGate;
 use Crustum\Mcp\Server\Tool;
 use Crustum\Mcp\Server\ToolInvoker;
 use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\McpContainerBindings;
 use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
@@ -43,14 +50,29 @@ class ToolSearch
     protected array $tools = [];
 
     /**
+     * Per-tool authorizer injected by the server context.
+     *
+     * @var \Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface
+     */
+    protected ToolAuthorizerInterface $authorizer;
+
+    /**
+     * Whether catalog dispatches skip the tool gate.
+     *
+     * @var bool
+     */
+    protected bool $trusted = false;
+
+    /**
      * Create a new tool search catalog.
      *
      * @param iterable<\Crustum\Mcp\Server\Tool|string> $tools Catalog tools
      */
     public function __construct(iterable $tools)
     {
-        $this->maxToolCalls = max(1, (int)Configure::read('Mcp.tool_search.max_tool_calls', 25));
-        $this->maxOutputBytes = max(256, (int)Configure::read('Mcp.tool_search.max_output_bytes', 65_536));
+        $this->authorizer = new AllowAllToolAuthorizer();
+        $this->maxToolCalls = max(1, (int)McpConfig::read('tool_search.max_tool_calls', 25));
+        $this->maxOutputBytes = max(256, (int)McpConfig::read('tool_search.max_output_bytes', 65_536));
 
         foreach ($tools as $tool) {
             if (!$tool instanceof Tool && !is_subclass_of($tool, Tool::class)) {
@@ -59,6 +81,19 @@ class ToolSearch
 
             $this->tools[] = $tool;
         }
+    }
+
+    /**
+     * Inject the server gate inputs (called by the server context).
+     *
+     * @param \Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface $authorizer Per-tool authorizer
+     * @param bool $trusted Whether dispatches skip the tool gate
+     * @return void
+     */
+    public function setAuthorization(ToolAuthorizerInterface $authorizer, bool $trusted = false): void
+    {
+        $this->authorizer = $authorizer;
+        $this->trusted = $trusted;
     }
 
     /**
@@ -74,16 +109,20 @@ class ToolSearch
     /**
      * Search the catalog for matching tools.
      *
+     * Denied tools never appear in results.
+     *
      * @param string $query Search query
      * @param int $limit Maximum results
+     * @param mixed $identity MCP request identity
      * @return array<string, mixed>
      */
-    public function search(string $query, int $limit): array
+    public function search(string $query, int $limit, mixed $identity = null): array
     {
         $terms = $this->terms($query);
+        $gate = new ToolGate($this->authorizer, $identity, $this->trusted);
 
         $candidates = $this->resolvedTools()
-            ->filter(fn(Tool $tool): bool => $tool->eligibleForRegistration())
+            ->filter(fn(Tool $tool): bool => $tool->eligibleForRegistration() && $gate->allows($tool->name()))
             ->values()
             ->map(function (Tool $tool, int $index) use ($terms): array {
                 $definition = $tool->toArray();
@@ -151,6 +190,8 @@ class ToolSearch
     /**
      * Execute catalog tools synchronously in order.
      *
+     * Denied tools fail with the same shape as unknown names.
+     *
      * @param array<int, array{name: string, arguments?: array<string, mixed>}> $calls Tool calls
      * @param \Crustum\Mcp\Request $parentRequest Parent MCP request
      * @return array<int, \Crustum\Mcp\Response>
@@ -160,10 +201,11 @@ class ToolSearch
         $results = [];
         $responses = [];
         $tools = $this->resolvedTools();
+        $gate = ToolGate::forRequest($this->authorizer, $parentRequest, $this->trusted);
         $size = $this->outputSize(['ok' => true, 'results' => []]);
 
         foreach ($calls as $index => $call) {
-            $invocation = $this->invokeTool($tools, $call['name'], $call['arguments'] ?? [], $parentRequest, $index);
+            $invocation = $this->invokeTool($tools, $call['name'], $call['arguments'] ?? [], $parentRequest, $index, $gate);
             $result = $invocation['result'];
             array_push($responses, ...$invocation['notifications']);
             $results[] = $entry = ['name' => $call['name'], ...$result];
@@ -199,17 +241,28 @@ class ToolSearch
      * Invoke a single catalog tool, preserving the parent request context.
      *
      * @param \Cake\Collection\Collection<int, \Crustum\Mcp\Server\Tool> $tools Resolved tools
+     * @param string $name Tool name
      * @param array<string, mixed> $arguments Tool arguments
      * @param \Crustum\Mcp\Request $parentRequest Parent MCP request
      * @param int $index Call index
+     * @param \Crustum\Mcp\Server\Authorization\ToolGate $gate Tool gate
      * @return array{notifications: array<int, \Crustum\Mcp\Response>, result: array<string, mixed>}
      */
-    protected function invokeTool(Collection $tools, string $name, array $arguments, Request $parentRequest, int $index): array
+    protected function invokeTool(Collection $tools, string $name, array $arguments, Request $parentRequest, int $index, ToolGate $gate): array
     {
         $params = ['name' => $name, 'arguments' => $arguments];
 
-        if ($parentRequest->meta() !== null) {
-            $params['_meta'] = $parentRequest->meta();
+        $meta = array_diff_key($parentRequest->meta() ?? [], ['progressToken' => true]);
+
+        if (is_array($meta[MetaKey::CLIENT_CAPABILITIES->value] ?? null)) {
+            $meta[MetaKey::CLIENT_CAPABILITIES->value] = array_diff_key(
+                $meta[MetaKey::CLIENT_CAPABILITIES->value],
+                ['elicitation' => true, 'sampling' => true, 'roots' => true],
+            );
+        }
+
+        if ($meta !== []) {
+            $params['_meta'] = $meta;
         }
 
         $request = new JsonRpcRequest(
@@ -224,16 +277,17 @@ class ToolSearch
 
         try {
             $mcpRequest = $request->toRequest();
+            $mcpRequest->setIdentity($parentRequest->getIdentity());
             McpContainerBindings::bindRequest($container, $mcpRequest);
 
             $tool = $tools->filter(fn(Tool $tool): bool => $tool->name() === $name)->first();
 
-            if (!$tool instanceof Tool) {
+            if (!$tool instanceof Tool || !$tool->eligibleForRegistration()) {
                 return ['notifications' => [], 'result' => $this->failedResult("Tool [{$name}] was not found in the catalog.")];
             }
 
-            if (!$tool->eligibleForRegistration()) {
-                return ['notifications' => [], 'result' => $this->failedResult("Tool [{$name}] is not available.")];
+            if (!$gate->allows($tool->name())) {
+                return ['notifications' => [], 'result' => $this->failedResult("Tool [{$name}] was not found in the catalog.")];
             }
 
             $toolResponses = new ToolInvoker(mirrorStructuredContent: false)->invoke($tool, $request);
@@ -257,6 +311,14 @@ class ToolSearch
                 'notifications' => $notifications,
                 'result' => $result ?? $this->failedResult("Tool [{$name}] returned no result."),
             ];
+        } catch (InputRequiredException) {
+            return $this->inputNotSupported($name);
+        } catch (JsonRpcException $jsonRpcException) {
+            if (!in_array($jsonRpcException->getCode(), [ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY->value, ErrorCode::INVALID_REQUEST->value], true)) {
+                throw $jsonRpcException;
+            }
+
+            return $this->inputNotSupported($name);
         } finally {
             if ($hadParentRequest && $boundParentRequest instanceof Request) {
                 McpContainerBindings::bindRequest($container, $boundParentRequest);
@@ -319,6 +381,20 @@ class ToolSearch
         return [
             'content' => [['type' => 'text', 'text' => $message]],
             'isError' => true,
+        ];
+    }
+
+    /**
+     * Build the result for a catalog tool that requested user input.
+     *
+     * @param string $name Tool name
+     * @return array{notifications: array<int, \Crustum\Mcp\Response>, result: array<string, mixed>}
+     */
+    protected function inputNotSupported(string $name): array
+    {
+        return [
+            'notifications' => [],
+            'result' => $this->failedResult("Tool [{$name}] requested user input, which is not supported through tool search."),
         ];
     }
 

@@ -32,8 +32,12 @@ use Crustum\Mcp\Enum\ProtocolVersion;
 use Crustum\Mcp\Exception\ClientException;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Schema\Implementation;
+use Crustum\Mcp\Server\Audit\AuditRecorder;
+use Crustum\Mcp\Server\Audit\AuditSettings;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\MirroredParameters;
 use Crustum\Mcp\Support\Str;
+use Throwable;
 
 /**
  * MCP client for local and remote servers.
@@ -67,6 +71,13 @@ class Client
      * @var array<int, string>
      */
     protected array $exceptTools = [];
+
+    /**
+     * Outgoing call audit settings (null disables client-side auditing).
+     *
+     * @var \Crustum\Mcp\Server\Audit\AuditSettings|null
+     */
+    protected ?AuditSettings $audit = null;
 
     /**
      * Create a new MCP client.
@@ -117,6 +128,59 @@ class Client
     public function getName(): ?string
     {
         return $this->name;
+    }
+
+    /**
+     * Enable auditing for outgoing calls made through this client.
+     *
+     * @param array<string, mixed> $overrides Methods, log, arguments, redact and maxLength overrides
+     * @return static
+     */
+    public function withAudit(array $overrides = []): static
+    {
+        $clone = clone $this;
+        $clone->audit = AuditSettings::forClient($overrides);
+
+        return $clone;
+    }
+
+    /**
+     * Label identifying this client in audit records.
+     *
+     * @return string
+     */
+    public function auditLabel(): string
+    {
+        if ($this->name !== null && $this->name !== '') {
+            return $this->name;
+        }
+
+        if ($this->transport instanceof HttpTransport) {
+            return $this->transport->url();
+        }
+
+        return 'local';
+    }
+
+    /**
+     * Resolve the client-side audit identity.
+     *
+     * @param string $method JSON-RPC method
+     * @return mixed
+     */
+    protected function auditIdentity(string $method): mixed
+    {
+        $resolver = McpConfig::read('audit.client_identity');
+
+        if (!is_callable($resolver)) {
+            return null;
+        }
+
+        try {
+            return $resolver($this->auditLabel(), $method);
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**
@@ -391,24 +455,40 @@ class Client
             throw new ClientException("MCP tool [{$name}] is not allowed on this client.");
         }
 
+        $recorder = AuditRecorder::forMethod($this->audit, 'out', 'tools/call', $this->auditIdentity('tools/call'), null, null, $this->auditLabel());
+
         try {
-            return new CallTool($name, $arguments, $mirroredParameters)->handle($this->protocol);
-        } catch (JsonRpcException $jsonRpcException) {
-            if ($jsonRpcException->getCode() !== ErrorCode::HEADER_MISMATCH->value) {
-                throw $jsonRpcException;
+            try {
+                $result = new CallTool($name, $arguments, $mirroredParameters)->handle($this->protocol);
+            } catch (JsonRpcException $jsonRpcException) {
+                if ($jsonRpcException->getCode() !== ErrorCode::HEADER_MISMATCH->value) {
+                    throw $jsonRpcException;
+                }
+
+                $refreshedTools = $this->tools()->toArray();
+                $refreshed = ($refreshedTools[$name] ?? null)?->mirroredParameters();
+
+                if (
+                    !$refreshed instanceof MirroredParameters
+                    || $refreshed->headers($arguments) === ($mirroredParameters?->headers($arguments) ?? [])
+                ) {
+                    throw $jsonRpcException;
+                }
+
+                $result = new CallTool($name, $arguments, $refreshed)->handle($this->protocol);
             }
 
-            $refreshedTools = $this->tools()->toArray();
-            $refreshed = ($refreshedTools[$name] ?? null)?->mirroredParameters();
+            $recorder?->record($name, $result->isError ? 'tool_error' : 'ok', $arguments, $result->isError ? $result->text() : null);
 
-            if (
-                !$refreshed instanceof MirroredParameters
-                || $refreshed->headers($arguments) === ($mirroredParameters?->headers($arguments) ?? [])
-            ) {
-                throw $jsonRpcException;
-            }
+            return $result;
+        } catch (AuthorizationRequiredException $exception) {
+            $recorder?->record($name, 'unauthorized', $arguments, $exception->getMessage());
 
-            return new CallTool($name, $arguments, $refreshed)->handle($this->protocol);
+            throw $exception;
+        } catch (Throwable $throwable) {
+            $recorder?->record($name, 'error', $arguments, $throwable->getMessage());
+
+            throw $throwable;
         }
     }
 
@@ -441,7 +521,22 @@ class Client
      */
     public function getPrompt(string $name, array $arguments = []): PromptResult
     {
-        return new GetPrompt($name, $arguments)->handle($this->protocol);
+        $recorder = AuditRecorder::forMethod($this->audit, 'out', 'prompts/get', $this->auditIdentity('prompts/get'), null, null, $this->auditLabel());
+
+        try {
+            $result = new GetPrompt($name, $arguments)->handle($this->protocol);
+            $recorder?->record($name, 'ok', $arguments);
+
+            return $result;
+        } catch (AuthorizationRequiredException $exception) {
+            $recorder?->record($name, 'unauthorized', $arguments, $exception->getMessage());
+
+            throw $exception;
+        } catch (Throwable $throwable) {
+            $recorder?->record($name, 'error', $arguments, $throwable->getMessage());
+
+            throw $throwable;
+        }
     }
 
     /**
@@ -472,7 +567,22 @@ class Client
      */
     public function readResource(string $uri): ResourceReadResult
     {
-        return new ReadResource($uri)->handle($this->protocol);
+        $recorder = AuditRecorder::forMethod($this->audit, 'out', 'resources/read', $this->auditIdentity('resources/read'), null, null, $this->auditLabel());
+
+        try {
+            $result = new ReadResource($uri)->handle($this->protocol);
+            $recorder?->record($uri, 'ok', []);
+
+            return $result;
+        } catch (AuthorizationRequiredException $exception) {
+            $recorder?->record($uri, 'unauthorized', [], $exception->getMessage());
+
+            throw $exception;
+        } catch (Throwable $throwable) {
+            $recorder?->record($uri, 'error', [], $throwable->getMessage());
+
+            throw $throwable;
+        }
     }
 
     /**
@@ -483,7 +593,7 @@ class Client
     public function __serialize(): array
     {
         if ($this->name !== null) {
-            return ['name' => $this->name];
+            return ['name' => $this->name, 'audit' => $this->audit];
         }
 
         return [
@@ -494,6 +604,7 @@ class Client
             'cache' => $this->protocol->cache(),
             'onlyTools' => $this->onlyTools,
             'exceptTools' => $this->exceptTools,
+            'audit' => $this->audit,
         ];
     }
 
@@ -526,6 +637,9 @@ class Client
         }
 
         $this->clientInfo ??= $this->defaultClientInfo();
+
+        $audit = Hash::get($data, 'audit');
+        $this->audit = $audit instanceof AuditSettings ? $audit : null;
 
         $this->protocol = new Protocol($this->transport, $this->clientInfo, $pinned);
         $this->protocol->useCache($cache instanceof ResponseCache ? $cache : null);

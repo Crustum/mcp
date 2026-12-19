@@ -5,12 +5,19 @@ namespace Crustum\Mcp\Server\Testing;
 
 use BackedEnum;
 use Cake\Collection\Collection;
+use Cake\Event\EventManager;
 use Cake\Utility\Hash;
 use Closure;
+use Crustum\Mcp\Enum\ElicitationAction;
+use Crustum\Mcp\Event\McpRequestBuildingEvent;
+use Crustum\Mcp\Exception\JsonRpcException;
+use Crustum\Mcp\Server;
+use Crustum\Mcp\Server\McpRequestBuilder;
 use Crustum\Mcp\Server\Primitive;
 use Crustum\Mcp\Server\Prompt;
 use Crustum\Mcp\Server\Resource;
 use Crustum\Mcp\Server\Tool;
+use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 use PHPUnit\Framework\Assert;
 use RuntimeException;
@@ -34,11 +41,15 @@ class TestResponse
      * @param \Crustum\Mcp\Server\Primitive $primitive Primitive under test
      * @param \Crustum\Mcp\Transport\JsonRpcResponse|iterable<int, \Crustum\Mcp\Transport\JsonRpcResponse> $response Response payload
      * @param mixed|null $actingAs Authenticated principal under test
+     * @param \Crustum\Mcp\Server|null $server Server under test, for input-required retries
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest|null $request Request under test, for input-required retries
      */
     public function __construct(
         protected Primitive $primitive,
         iterable|JsonRpcResponse $response,
         protected mixed $actingAs = null,
+        protected ?Server $server = null,
+        protected ?JsonRpcRequest $request = null,
     ) {
         $responses = is_iterable($response)
             ? iterator_to_array($response)
@@ -94,6 +105,193 @@ class TestResponse
         );
 
         return $this;
+    }
+
+    /**
+     * Assert that the response requires additional input.
+     *
+     * @return static
+     */
+    public function assertInputRequired(): static
+    {
+        Assert::assertSame(
+            'input_required',
+            $this->result()['resultType'] ?? null,
+            'The response does not require additional input.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert that the response elicits with the given message.
+     *
+     * @param string $message Expected elicitation message
+     * @return static
+     */
+    public function assertElicits(string $message): static
+    {
+        Assert::assertTrue(
+            (new Collection($this->inputRequests()))->some(
+                fn(array $request): bool => ($request['method'] ?? null) === 'elicitation/create'
+                    && ($request['params']['message'] ?? null) === $message,
+            ),
+            "The response does not elicit [{$message}].",
+        );
+
+        return $this;
+    }
+
+    /**
+     * Get the JSON-RPC result payload.
+     *
+     * @return array<string, mixed>
+     */
+    protected function result(): array
+    {
+        $result = $this->response->toArray()['result'] ?? [];
+
+        return is_array($result) ? $result : [];
+    }
+
+    /**
+     * Get the input requests carried by an input-required result.
+     *
+     * @return array<array-key, array<string, mixed>>
+     */
+    protected function inputRequests(): array
+    {
+        $inputRequests = $this->result()['inputRequests'] ?? [];
+
+        return is_array($inputRequests) || is_object($inputRequests) ? (array)$inputRequests : [];
+    }
+
+    /**
+     * Answer the pending elicitation by declining it.
+     *
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function decline(int|string|null $key = null): self
+    {
+        return $this->respond(null, ElicitationAction::Decline, $key);
+    }
+
+    /**
+     * Answer the pending elicitation by cancelling it.
+     *
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function cancel(int|string|null $key = null): self
+    {
+        return $this->respond(null, ElicitationAction::Cancel, $key);
+    }
+
+    /**
+     * Answer the pending input request and continue the round-trip.
+     *
+     * @param mixed $content Response content, null for action-only answers
+     * @param \Crustum\Mcp\Enum\ElicitationAction|string $action Client action
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function respond(mixed $content, ElicitationAction|string $action = ElicitationAction::Accept, int|string|null $key = null): self
+    {
+        $inputResponse = ['action' => $action instanceof ElicitationAction ? $action->value : $action];
+
+        if ($content !== null) {
+            $inputResponse['content'] = $content;
+        }
+
+        return $this->respondWith($inputResponse, $key);
+    }
+
+    /**
+     * Answer the pending input request with a raw response payload.
+     *
+     * @param array<string, mixed> $inputResponse Input response payload
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function respondWith(array $inputResponse, int|string|null $key = null): self
+    {
+        if (!$this->server instanceof Server || !$this->request instanceof JsonRpcRequest) {
+            throw new RuntimeException('This response cannot be retried.');
+        }
+
+        $inputRequests = $this->inputRequests();
+        $key ??= array_key_first($inputRequests);
+
+        if ($key === null) {
+            throw new RuntimeException('The response does not contain an input request.');
+        }
+
+        if (!array_key_exists($key, $inputRequests)) {
+            throw new RuntimeException("The response does not contain an input request for [{$key}].");
+        }
+
+        $requestState = $this->result()['requestState'] ?? null;
+
+        $request = clone $this->request;
+        $inputResponses = $this->request->params['inputResponses'] ?? [];
+        $request->params['inputResponses'] = [
+            ...(is_array($inputResponses) ? $inputResponses : []),
+            $key => $inputResponse,
+        ];
+
+        if (is_string($requestState)) {
+            $request->params['requestState'] = $requestState;
+        }
+
+        return new self($this->primitive, $this->executeForRetry($this->server, $request), $this->actingAs, $this->server, $request);
+    }
+
+    /**
+     * Execute a request, reapplying the acting principal for retries.
+     *
+     * @param \Crustum\Mcp\Server $server Server instance
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
+     * @return \Crustum\Mcp\Transport\JsonRpcResponse|iterable<int, \Crustum\Mcp\Transport\JsonRpcResponse>
+     */
+    protected function executeForRetry(Server $server, JsonRpcRequest $request): mixed
+    {
+        $listener = null;
+
+        if ($this->actingAs !== null) {
+            $principal = $this->actingAs;
+            $listener = static function (McpRequestBuildingEvent $event) use ($principal): void {
+                $event->getMcpRequest()->setIdentity($principal);
+            };
+
+            EventManager::instance()->on(McpRequestBuildingEvent::NAME, $listener);
+        }
+
+        try {
+            return $this->executeServerRequest($server, $request);
+        } finally {
+            if ($listener !== null) {
+                EventManager::instance()->off(McpRequestBuildingEvent::NAME, $listener);
+            }
+
+            McpRequestBuilder::reset();
+        }
+    }
+
+    /**
+     * Execute a JSON-RPC request against a server under test.
+     *
+     * @param \Crustum\Mcp\Server $server Server instance
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
+     * @return \Crustum\Mcp\Transport\JsonRpcResponse|iterable<int, \Crustum\Mcp\Transport\JsonRpcResponse>
+     */
+    protected function executeServerRequest(Server $server, JsonRpcRequest $request): mixed
+    {
+        try {
+            return (fn(): iterable|JsonRpcResponse => $this->runMethodHandle($request, $this->createContext()))->call($server);
+        } catch (JsonRpcException $jsonRpcException) {
+            return $jsonRpcException->toJsonRpcResponse();
+        }
     }
 
     /**
@@ -491,6 +689,38 @@ class TestResponse
     }
 
     /**
+     * Assert that a progress notification was sent.
+     *
+     * @param float|int $progress Expected progress value
+     * @param float|int|null $total Expected total value
+     * @param string|null $message Expected progress message
+     * @return static
+     */
+    public function assertSentProgress(int|float $progress, int|float|null $total = null, ?string $message = null): static
+    {
+        $expected = array_filter(
+            ['progress' => $progress, 'total' => $total, 'message' => $message],
+            fn(mixed $value): bool => $value !== null,
+        );
+
+        foreach ($this->notifications as $notification) {
+            $content = $notification->toArray();
+
+            if ($content['method'] !== 'notifications/progress') {
+                continue;
+            }
+
+            if (array_diff_key($content['params'], ['progressToken' => true]) !== $expected) {
+                continue;
+            }
+
+            return $this;
+        }
+
+        Assert::fail("The expected progress [{$progress}] was not sent.");
+    }
+
+    /**
      * Assert the primitive name.
      *
      * @param string $name Expected primitive name
@@ -549,6 +779,31 @@ class TestResponse
     public function assertOk(): static
     {
         return $this->assertHasNoErrors();
+    }
+
+    /**
+     * Assert that the response carries a JSON-RPC error code and optional data.
+     *
+     * @param int $code Expected error code
+     * @param array<string, mixed>|null $data Expected error data
+     * @return static
+     */
+    public function assertErrorCode(int $code, ?array $data = null): static
+    {
+        $error = $this->response->toArray()['error'] ?? null;
+
+        Assert::assertIsArray($error, 'The response is not a JSON-RPC error.');
+        Assert::assertSame($code, $error['code'] ?? null, 'The response does not carry the expected error code.');
+
+        if ($data !== null) {
+            Assert::assertSame(
+                $data,
+                json_decode((string)json_encode($error['data'] ?? null), true),
+                'The response does not carry the expected error data.',
+            );
+        }
+
+        return $this;
     }
 
     /**
@@ -713,10 +968,10 @@ class TestResponse
     {
         return (match (true) {
             $this->primitive instanceof Tool => new Collection($this->response->toArray()['result']['content'] ?? [])
-                ->map(fn(array $message): string => $message['text'] ?? $message['data'] ?? ''),
+                ->map(fn(array $message): string => $message['text'] ?? $message['data'] ?? $message['resource']['text'] ?? $message['resource']['blob'] ?? ''),
             $this->primitive instanceof Prompt => new Collection($this->response->toArray()['result']['messages'] ?? [])
                 ->map(fn(array $message): array => $message['content'])
-                ->map(fn(array $content): string => $content['text'] ?? $content['data'] ?? ''),
+                ->map(fn(array $content): string => $content['text'] ?? $content['data'] ?? $content['resource']['text'] ?? $content['resource']['blob'] ?? ''),
             $this->primitive instanceof Resource => new Collection($this->response->toArray()['result']['contents'] ?? [])
                 ->map(fn(array $item): string => $item['text'] ?? $item['blob'] ?? ''),
             default => throw new RuntimeException('This primitive type is not supported.'),

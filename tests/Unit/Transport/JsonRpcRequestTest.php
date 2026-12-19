@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+use Cake\Validation\Validator;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Request;
 use Crustum\Mcp\Transport\JsonRpcRequest;
@@ -257,6 +258,9 @@ it('mirrors the named target into a header', function (string $method, string $k
     ['tools/call', 'name', 'get_weather'],
     ['prompts/get', 'name', 'summarize'],
     ['resources/read', 'uri', 'file:///projects/myapp/config.json'],
+    ['tasks/get', 'taskId', '786512e2-9e0d-44bd-8f29-789f320fe840'],
+    ['tasks/update', 'taskId', '786512e2-9e0d-44bd-8f29-789f320fe840'],
+    ['tasks/cancel', 'taskId', '786512e2-9e0d-44bd-8f29-789f320fe840'],
 ]);
 
 it('encodes a mirrored name that is not header safe', function (): void {
@@ -271,4 +275,47 @@ it('omits the name header when the body carries no usable name', function (): vo
     expect($request->mirroredHeaders())->toEqual(['Mcp-Method' => 'tools/call'])
         ->and($request->requiresName())->toBeTrue()
         ->and($request->name())->toBeNull();
+});
+
+it('validates params and returns the validated data', function (): void {
+    $request = new JsonRpcRequest(1, 'tools/list', ['cursor' => 'abc']);
+
+    $validator = new Validator();
+    $validator
+        ->add('cursor', 'string', [
+            'rule' => is_string(...),
+            'message' => 'The cursor field must be a string.',
+        ])
+        ->allowEmptyString('cursor');
+
+    expect($request->validate($validator))->toBe(['cursor' => 'abc']);
+});
+
+it('throws invalid params carrying the request id when validation fails', function (): void {
+    $request = new JsonRpcRequest(7, 'tools/list', ['cursor' => 1]);
+
+    $validator = new Validator();
+    $validator
+        ->add('cursor', 'string', [
+            'rule' => is_string(...),
+            'message' => 'The cursor field must be a string.',
+        ])
+        ->allowEmptyString('cursor');
+
+    try {
+        $request->validate($validator);
+    } catch (JsonRpcException $jsonRpcException) {
+        expect($jsonRpcException->toJsonRpcResponse()->toArray())->toBe([
+            'jsonrpc' => '2.0',
+            'id' => 7,
+            'error' => [
+                'code' => -32602,
+                'message' => 'The cursor field must be a string.',
+            ],
+        ]);
+
+        return;
+    }
+
+    $this->fail('Expected a JsonRpcException.');
 });

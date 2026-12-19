@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Client\OAuth;
 
+use Crustum\Mcp\Client\OAuth\Enum\TokenEndpointAuthMethod;
 use SensitiveParameter;
 
 /**
@@ -20,6 +21,7 @@ class TokenSet
      * @param string|null $scope Granted scope
      * @param string|null $clientId OAuth client identifier
      * @param string|null $clientSecret OAuth client secret
+     * @param \Crustum\Mcp\Client\OAuth\Enum\TokenEndpointAuthMethod|null $tokenEndpointAuthMethod Token endpoint auth method the token was obtained with
      */
     public function __construct(
         #[SensitiveParameter]
@@ -32,6 +34,7 @@ class TokenSet
         public ?string $clientId = null,
         #[SensitiveParameter]
         public ?string $clientSecret = null,
+        public ?TokenEndpointAuthMethod $tokenEndpointAuthMethod = null,
     ) {
     }
 

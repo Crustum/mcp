@@ -1,19 +1,21 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
+use Crustum\Mcp\Support\McpConfig;
 use Override;
 
 /**
- * Bake command for MCP server classes.
+ * Bake command for MCP resource classes.
  *
  * Usage:
  * ```
- * bin/cake bake mcp_server ExampleServer
+ * bin/cake bake mcp_resource ExampleResource
  * ```
  */
-class McpServerCommand extends McpBakeCommand
+class McpResourceCommand extends McpBakeCommand
 {
     /**
      * @inheritDoc
@@ -21,7 +23,7 @@ class McpServerCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_server';
+        return McpConfig::bake('resource');
     }
 
     /**
@@ -30,7 +32,7 @@ class McpServerCommand extends McpBakeCommand
     #[Override]
     public static function getDescription(): string
     {
-        return 'Bake an MCP server class';
+        return 'Bake an MCP resource class';
     }
 
     /**
@@ -38,7 +40,7 @@ class McpServerCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_server';
+        return McpConfig::bakePrefix() . '_resource';
     }
 
     /**
@@ -46,7 +48,7 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function pathFragment(): string
     {
-        return 'Mcp/Servers/';
+        return 'Mcp/Resources/';
     }
 
     /**
@@ -54,7 +56,7 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function namespaceSuffix(): string
     {
-        return 'Mcp\\Servers';
+        return 'Mcp\\Resources';
     }
 
     /**
@@ -62,7 +64,7 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function templateName(): string
     {
-        return 'server';
+        return 'resource';
     }
 
     /**
@@ -70,19 +72,6 @@ class McpServerCommand extends McpBakeCommand
      */
     protected function typeLabel(): string
     {
-        return 'server';
-    }
-
-    /**
-     * @inheritDoc
-     */
-    #[Override]
-    protected function templateVariables(string $name): array
-    {
-        $serverDisplayName = trim((string)preg_replace('/(?<!^)([A-Z])/', ' $1', $name));
-
-        return [
-            'serverDisplayName' => $serverDisplayName,
-        ];
+        return 'resource';
     }
 }

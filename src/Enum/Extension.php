@@ -8,5 +8,7 @@ namespace Crustum\Mcp\Enum;
  */
 enum Extension: string
 {
+    case Skills = 'io.modelcontextprotocol/skills';
+
     case Ui = 'io.modelcontextprotocol/ui';
 }

@@ -10,6 +10,7 @@ use Cake\Utility\Hash;
 use Closure;
 use Crustum\Mcp\Client\Exception\OAuthException;
 use Crustum\Mcp\Client\Trait\InteractsWithOAuthEndpointsTrait;
+use Crustum\Mcp\Support\Str;
 
 /**
  * Discovers OAuth authorization server metadata for MCP protected resources.
@@ -78,6 +79,10 @@ class AuthServerDiscovery
 
         $this->requireResourceMatches($resourceMetadata, $resourceUrl);
 
+        if ($resourceMetadata === [] && $resourceMetadataUrl === null) {
+            $resourceMetadata = $this->fetchRootResourceMetadata($resourceUrl);
+        }
+
         $issuer = $this->issuerFrom($resourceMetadata) ?? $this->origin($resourceUrl);
 
         $this->requireSecure($issuer);
@@ -85,7 +90,7 @@ class AuthServerDiscovery
 
         $serverMetadata = $this->fetchMetadata($issuer);
 
-        if (!hash_equals($issuer, $serverMetadata->issuer)) {
+        if (!hash_equals(Str::chopEnd($issuer, '/'), Str::chopEnd($serverMetadata->issuer, '/'))) {
             throw new OAuthException("Authorization server issuer [{$serverMetadata->issuer}] did not match the expected issuer [{$issuer}].");
         }
 
@@ -101,7 +106,9 @@ class AuthServerDiscovery
 
         $scopesSupported = array_values(array_map(strval(...), (array)($resourceMetadata['scopes_supported'] ?? [])));
 
-        return new DiscoveryResult($serverMetadata, $scopesSupported);
+        $resource = Hash::get($resourceMetadata, 'resource');
+
+        return new DiscoveryResult($serverMetadata, $scopesSupported, is_string($resource) ? $resource : $resourceUrl);
     }
 
     /**
@@ -191,7 +198,7 @@ class AuthServerDiscovery
                     'redirect' => 0,
                     'curl' => $curl,
                 ]);
-            } catch (NetworkException | MissingResponseException $exception) {
+            } catch (NetworkException|MissingResponseException $exception) {
                 throw new OAuthException("Unable to reach the resource [{$resourceUrl}] to verify its protected resource metadata.", 0, $exception);
             }
 
@@ -274,6 +281,31 @@ class AuthServerDiscovery
         }
 
         return [];
+    }
+
+    /**
+     * Fetch root protected resource metadata, accepting only an origin resource.
+     *
+     * @param string $resourceUrl Protected resource URL
+     * @return array<string, mixed>
+     */
+    protected function fetchRootResourceMetadata(string $resourceUrl): array
+    {
+        $origin = $this->origin($resourceUrl);
+        $metadataUrl = $origin . '/.well-known/oauth-protected-resource';
+
+        if ($metadataUrl === $this->wellKnown($resourceUrl, 'oauth-protected-resource')) {
+            return [];
+        }
+
+        $this->requireFetchable($metadataUrl, $resourceUrl);
+
+        $resourceMetadata = $this->fetchResourceMetadata($metadataUrl);
+        $resource = Hash::get($resourceMetadata, 'resource');
+
+        return !is_string($resource) || in_array($resource, [$resourceUrl, $origin, $origin . '/'], true)
+            ? $resourceMetadata
+            : [];
     }
 
     /**
@@ -436,11 +468,15 @@ class AuthServerDiscovery
         $host = $this->normalizedHost($this->parse($url)['host']);
 
         if (!$this->isLocalhost($host) && !$this->isIpAddress($host)) {
-            if (!$resolve || ($this->usesProxy() && !$this->isLocalName($host))) {
+            if (!$resolve) {
                 return;
             }
 
             if ($this->resolve($host) === []) {
+                if ($this->usesProxy() && !$this->isLocalName($host)) {
+                    return;
+                }
+
                 throw new OAuthException("OAuth endpoint [{$url}] cannot use a private, internal, or unresolvable host.");
             }
         }

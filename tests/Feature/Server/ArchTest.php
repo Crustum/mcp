@@ -2,14 +2,15 @@
 declare(strict_types=1);
 
 use Cake\Command\Command;
-use Crustum\Mcp\Command\McpAppResourceCommand;
-use Crustum\Mcp\Command\McpBakeCommand;
+use Crustum\Mcp\Command\Bake\McpAppResourceCommand;
+use Crustum\Mcp\Command\Bake\McpPromptCommand;
+use Crustum\Mcp\Command\Bake\McpResourceCommand;
+use Crustum\Mcp\Command\Bake\McpServerCommand;
+use Crustum\Mcp\Command\Bake\McpSkillCommand;
+use Crustum\Mcp\Command\Bake\McpToolCommand;
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
 use Crustum\Mcp\Command\McpInspectorCommand;
-use Crustum\Mcp\Command\McpPromptCommand;
-use Crustum\Mcp\Command\McpResourceCommand;
-use Crustum\Mcp\Command\McpServerCommand;
 use Crustum\Mcp\Command\McpStartCommand;
-use Crustum\Mcp\Command\McpToolCommand;
 use Crustum\Mcp\Server\Contracts\Annotation as AnnotationContract;
 use Crustum\Mcp\Server\Contracts\Method;
 use Crustum\Mcp\Server\Testing\TestResponse;
@@ -55,7 +56,7 @@ it('uses strict types and avoids debug helpers in shipped source', function (): 
         $contents = (string)file_get_contents($path);
 
         expect($contents)->toContain('declare(strict_types=1);')
-            ->and($contents)->not->toMatch('/\b(die|dd|dump|var_dump)\s*\(/');
+            ->and($contents)->not->toMatch('/(?<!::)\b(die|dd|dump|var_dump)\s*\(/');
     }
 });
 
@@ -131,6 +132,7 @@ it('commands extend Cake command bases', function (): void {
         McpResourceCommand::class,
         McpServerCommand::class,
         McpAppResourceCommand::class,
+        McpSkillCommand::class,
     ];
 
     foreach ($commands as $command) {

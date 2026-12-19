@@ -134,11 +134,17 @@ class StdioTransport implements Transport
      */
     public function receive(): string
     {
-        if (!$this->process instanceof Process) {
+        $process = $this->process;
+
+        if (!$process instanceof Process) {
             throw new ClientException('Transport is not connected.');
         }
 
-        return $this->popLine() ?? $this->readNextLine($this->process);
+        $line = $this->popLine() ?? $this->readNextLine($process);
+
+        $process->clearErrorOutput();
+
+        return $line;
     }
 
     /**
@@ -149,42 +155,28 @@ class StdioTransport implements Transport
      */
     protected function readNextLine(Process $process): string
     {
-        $process->setIdleTimeout($this->timeoutSeconds);
+        $process->setTimeout($this->timeoutSeconds > 0 ? microtime(true) - $process->getStartTime() + $this->timeoutSeconds : null);
 
         try {
-            $found = $process->waitUntil($this->bufferUntilNewline(...));
+            foreach ($process->getIterator(Process::ITER_SKIP_ERR) as $output) {
+                $this->buffer .= $output;
+
+                $line = $this->popLine();
+
+                if ($line !== null) {
+                    return $line;
+                }
+            }
         } catch (ProcessTimedOutException) {
             $this->disconnect();
 
             throw new TimeoutException('Timed out while waiting for server response.');
         }
 
-        if (!$found) {
-            $stderr = trim($process->getErrorOutput());
-            $suffix = $stderr === '' ? '' : " stderr: {$stderr}";
+        $stderr = trim($process->getErrorOutput());
+        $suffix = $stderr === '' ? '' : " stderr: {$stderr}";
 
-            $this->failWith("Subprocess [{$this->command}] closed its output before sending a complete response.{$suffix}");
-        }
-
-        return $this->popLine() ?? $this->failWith('Subprocess output stream did not yield a complete line.');
-    }
-
-    /**
-     * Append subprocess output chunks until a newline is available.
-     *
-     * @param string $type Output stream type
-     * @param string $chunk Output chunk
-     * @return bool Whether a complete line is buffered
-     */
-    protected function bufferUntilNewline(string $type, string $chunk): bool
-    {
-        if ($type !== Process::OUT) {
-            return false;
-        }
-
-        $this->buffer .= $chunk;
-
-        return str_contains($this->buffer, "\n");
+        $this->failWith("Subprocess [{$this->command}] closed its output before sending a complete response.{$suffix}");
     }
 
     /**

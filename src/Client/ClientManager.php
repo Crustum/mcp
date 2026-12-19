@@ -3,11 +3,11 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Client;
 
-use Cake\Core\Configure;
 use Closure;
 use Crustum\Mcp\Client as McpClient;
 use Crustum\Mcp\Enum\ProtocolVersion;
 use Crustum\Mcp\Exception\ClientException;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Trait\MacroableTrait;
 use Crustum\Mcp\WebClient;
 
@@ -99,7 +99,7 @@ class ClientManager
     {
         $client = match (true) {
             isset($this->factories[$name]) => ($this->factories[$name])(),
-            is_array(Configure::read("Mcp.clients.{$name}")) => $this->fromConfig($name),
+            is_array(McpConfig::read("clients.{$name}")) => $this->fromConfig($name),
             default => throw new ClientException("MCP client [{$name}] has not been registered."),
         };
 
@@ -109,21 +109,24 @@ class ClientManager
     /**
      * Build a client from application configuration.
      *
+     * Configuration is read under the active root (`clients.<name>`), so a
+     * custom root keeps working without code changes.
+     *
      * @param string $name Client name
      * @return \Crustum\Mcp\Client
      * @throws \Crustum\Mcp\Exception\ClientException When neither a URL nor a command is configured
      */
     protected function fromConfig(string $name): McpClient
     {
-        $key = "Mcp.clients.{$name}";
-        $url = Configure::read("{$key}.url");
-        $command = Configure::read("{$key}.command");
+        $base = "clients.{$name}";
+        $url = McpConfig::read("{$base}.url");
+        $command = McpConfig::read("{$base}.command");
 
         if (is_string($url) && $url !== '') {
-            $client = $this->webClientFromConfig($key);
+            $client = $this->webClientFromConfig($base);
         } elseif (is_string($command) && $command !== '') {
-            $args = Configure::read("{$key}.args", []);
-            $env = Configure::read("{$key}.env", []);
+            $args = McpConfig::read("{$base}.args", []);
+            $env = McpConfig::read("{$base}.env", []);
 
             $client = McpClient::local(
                 $command,
@@ -134,13 +137,13 @@ class ClientManager
             throw new ClientException("MCP client [{$name}] must define a [url] or [command].");
         }
 
-        $timeout = Configure::read("{$key}.timeout");
+        $timeout = McpConfig::read("{$base}.timeout");
 
         if (is_numeric($timeout)) {
             $client->withTimeout((float)$timeout);
         }
 
-        $cache = Configure::read("{$key}.cache");
+        $cache = McpConfig::read("{$base}.cache");
 
         if ($cache) {
             $cached = is_array($cache) ? array_intersect_key($cache, ['store' => true, 'for' => true]) : [];
@@ -151,19 +154,19 @@ class ClientManager
             );
         }
 
-        $version = Configure::read("{$key}.protocol_version");
+        $version = McpConfig::read("{$base}.protocol_version");
 
         if (is_string($version) && $version !== '') {
             $client->withProtocolVersion(ProtocolVersion::from($version));
         }
 
-        $only = Configure::read("{$key}.tools.only");
+        $only = McpConfig::read("{$base}.tools.only");
 
         if (is_array($only)) {
             $client->onlyTools(array_values(array_filter($only, is_string(...))));
         }
 
-        $except = Configure::read("{$key}.tools.except", []);
+        $except = McpConfig::read("{$base}.tools.except", []);
 
         if (is_array($except)) {
             $client->exceptTools(array_values(array_filter($except, is_string(...))));
@@ -175,15 +178,15 @@ class ClientManager
     /**
      * Build a web client from application configuration.
      *
-     * @param string $key Configuration key prefix
+     * @param string $base Configuration base path (for example `clients.github`)
      * @return \Crustum\Mcp\WebClient
      */
-    protected function webClientFromConfig(string $key): WebClient
+    protected function webClientFromConfig(string $base): WebClient
     {
-        $url = Configure::read("{$key}.url");
-        $headers = Configure::read("{$key}.headers", []);
-        $token = Configure::read("{$key}.token");
-        $oauth = Configure::read("{$key}.oauth");
+        $url = McpConfig::read("{$base}.url");
+        $headers = McpConfig::read("{$base}.headers", []);
+        $token = McpConfig::read("{$base}.token");
+        $oauth = McpConfig::read("{$base}.oauth");
 
         $client = McpClient::web(is_string($url) && $url !== '' ? $url : '');
 

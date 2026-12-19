@@ -3,9 +3,9 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Schema;
 
-use Cake\Core\Configure;
 use Crustum\Mcp\Contracts\Arrayable;
 use Crustum\Mcp\Enum\IconTheme;
+use Crustum\Mcp\Support\McpConfig;
 
 /**
  * MCP icon schema value.
@@ -45,7 +45,7 @@ class Icon implements Arrayable
             return new self($src, $mimeType, $sizes, $theme);
         }
 
-        $base = (string)Configure::read('Mcp.asset_base_url', '');
+        $base = (string)McpConfig::read('asset_base_url', '');
         $resolved = $base !== '' ? rtrim($base, '/') . '/' . ltrim($src, '/') : '/' . ltrim($src, '/');
 
         return new self($resolved, $mimeType, $sizes, $theme);

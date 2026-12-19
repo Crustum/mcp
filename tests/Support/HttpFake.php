@@ -15,6 +15,18 @@ use Psr\Http\Message\RequestInterface;
 class HttpFake
 {
     /**
+     * Hosts covered by the `*` wildcard pattern.
+     *
+     * Cake 6 mock matching only supports exact URLs and trailing `/*`
+     * suffix patterns, so a bare `*` (catch-all in Cake 5) is expanded
+     * to per-host patterns. Add new hosts here when tests use `*` fakes
+     * against them.
+     *
+     * @var array<int, string>
+     */
+    protected const WILDCARD_HOSTS = ['mcp.test', 'auth.test', 'metadata.test', 'example.test', 'custom.test'];
+
+    /**
      * Recorded outbound HTTP requests with their options.
      *
      * @var array<int, \Crustum\Mcp\Test\Support\HttpFakeRequest>
@@ -90,15 +102,17 @@ class HttpFake
     {
         static::clear();
 
+        foreach (static::wildcardPatterns() as $pattern) {
+            Client::addMockResponse('DELETE', $pattern, static::response(), [
+                'match' => static function (RequestInterface $request, array $options = []) use ($message): bool {
+                    static::record($request, $options);
+
+                    throw new NetworkException($message, $request);
+                },
+            ]);
+        }
+
         static::register('*', $response);
-
-        Client::addMockResponse('DELETE', '*', static::response(), [
-            'match' => static function (RequestInterface $request, array $options = []) use ($message): bool {
-                static::record($request, $options);
-
-                throw new NetworkException($message, $request);
-            },
-        ]);
     }
 
     /**
@@ -112,13 +126,15 @@ class HttpFake
         static::clear();
 
         foreach (['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as $method) {
-            Client::addMockResponse($method, '*', static::response(), [
-                'match' => static function (RequestInterface $request, array $options = []) use ($message): bool {
-                    static::record($request, $options);
+            foreach (static::wildcardPatterns() as $pattern) {
+                Client::addMockResponse($method, $pattern, static::response(), [
+                    'match' => static function (RequestInterface $request, array $options = []) use ($message): bool {
+                        static::record($request, $options);
 
-                    throw new NetworkException($message, $request);
-                },
-            ]);
+                        throw new NetworkException($message, $request);
+                    },
+                ]);
+            }
         }
     }
 
@@ -220,25 +236,46 @@ class HttpFake
     /**
      * Register a mock response for all HTTP methods.
      *
-     * @param string $url URL or wildcard pattern
+     * @param string $url URL, trailing `/*` suffix pattern, or `*` catch-all for the registered test hosts
      * @param \Cake\Http\Client\Response $response Mock response
      * @return void
      */
     public static function register(string $url, Response $response): void
     {
-        foreach (['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as $method) {
-            Client::addMockResponse($method, $url, $response, [
-                'match' => static function (RequestInterface $request, array $options = []) use ($method): bool {
-                    if ($request->getMethod() !== $method) {
-                        return false;
-                    }
+        $patterns = $url === '*' ? static::wildcardPatterns() : [$url];
 
-                    static::record($request, $options);
+        foreach ($patterns as $pattern) {
+            foreach (['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as $method) {
+                Client::addMockResponse($method, $pattern, $response, [
+                    'match' => static function (RequestInterface $request, array $options = []) use ($method): bool {
+                        if ($request->getMethod() !== $method) {
+                            return false;
+                        }
 
-                    return true;
-                },
-            ]);
+                        static::record($request, $options);
+
+                        return true;
+                    },
+                ]);
+            }
         }
+    }
+
+    /**
+     * Expand the `*` catch-all into per-host suffix patterns Cake 6 can match.
+     *
+     * @return array<int, string>
+     */
+    protected static function wildcardPatterns(): array
+    {
+        $patterns = [];
+
+        foreach (static::WILDCARD_HOSTS as $host) {
+            $patterns[] = 'https://' . $host . '/*';
+            $patterns[] = 'http://' . $host . '/*';
+        }
+
+        return $patterns;
     }
 
     /**

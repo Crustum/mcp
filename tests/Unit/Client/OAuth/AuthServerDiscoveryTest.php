@@ -235,3 +235,75 @@ it('still resolves hosts when only an http proxy is configured', function (): vo
         putenv('HTTP_PROXY');
     }
 });
+
+it('rejects hosts resolving to private addresses when an https proxy is configured', function (string $host, string $address): void {
+    resolveHosts(['mcp.example.com' => ['93.184.216.34'], $host => [$address]]);
+    putenv('HTTPS_PROXY=http://proxy.test:3128');
+
+    Http::fake([
+        'https://mcp.example.com/.well-known/oauth-protected-resource/mcp' => Http::response([
+            'authorization_servers' => ["https://{$host}"],
+        ]),
+    ]);
+
+    try {
+        expect(fn(): DiscoveryResult => (new AuthServerDiscovery())->discover('https://mcp.example.com/mcp'))
+            ->toThrow(OAuthException::class, 'cannot use a private, internal, or unresolvable host');
+
+        Http::assertNotSent(fn($request): bool => str_starts_with($request->url(), "https://{$host}/"));
+    } finally {
+        putenv('HTTPS_PROXY');
+    }
+})->with([
+    'private service name' => ['payments.prod.svc', '10.0.0.5'],
+    'decimal loopback' => ['2130706433', '127.0.0.1'],
+]);
+
+it('accepts an issuer that differs from the advertised authorization server only by a trailing slash', function (string $advertised, string $issuer): void {
+    resolveHosts(['mcp.test' => ['93.184.216.34'], 'auth.test' => ['93.184.216.34']]);
+
+    Http::fake([
+        'https://mcp.test/.well-known/oauth-protected-resource/mcp' => Http::response(['authorization_servers' => [$advertised]]),
+        'https://auth.test/.well-known/oauth-authorization-server' => Http::response([
+            'issuer' => $issuer,
+            'authorization_endpoint' => 'https://auth.test/authorize',
+            'token_endpoint' => 'https://auth.test/token',
+        ]),
+        'https://auth.test/.well-known/oauth-authorization-server/tenant' => Http::response([
+            'issuer' => $issuer,
+            'authorization_endpoint' => 'https://auth.test/authorize',
+            'token_endpoint' => 'https://auth.test/token',
+        ]),
+    ]);
+
+    expect((new AuthServerDiscovery())->discover('https://mcp.test/mcp')->server->issuer)->toBe($issuer);
+})->with([
+    'advertised with slash' => ['https://auth.test/', 'https://auth.test'],
+    'issuer with slash' => ['https://auth.test', 'https://auth.test/'],
+    'path advertised with slash' => ['https://auth.test/tenant/', 'https://auth.test/tenant'],
+]);
+
+it('rejects an issuer that differs from the advertised authorization server by more than a trailing slash', function (string $advertised, string $issuer): void {
+    resolveHosts(['mcp.test' => ['93.184.216.34'], 'auth.test' => ['93.184.216.34']]);
+
+    Http::fake([
+        'https://mcp.test/.well-known/oauth-protected-resource/mcp' => Http::response(['authorization_servers' => [$advertised]]),
+        'https://auth.test/.well-known/oauth-authorization-server' => Http::response([
+            'issuer' => $issuer,
+            'authorization_endpoint' => 'https://auth.test/authorize',
+            'token_endpoint' => 'https://auth.test/token',
+        ]),
+        'https://auth.test/.well-known/oauth-authorization-server/tenant' => Http::response([
+            'issuer' => $issuer,
+            'authorization_endpoint' => 'https://auth.test/authorize',
+            'token_endpoint' => 'https://auth.test/token',
+        ]),
+    ]);
+
+    expect(fn(): DiscoveryResult => (new AuthServerDiscovery())->discover('https://mcp.test/mcp'))
+        ->toThrow(OAuthException::class, 'did not match the expected issuer');
+})->with([
+    'different path' => ['https://auth.test/', 'https://auth.test/tenant'],
+    'double slash' => ['https://auth.test//', 'https://auth.test'],
+    'different host' => ['https://auth.test/', 'https://other.test'],
+]);

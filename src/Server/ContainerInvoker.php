@@ -130,7 +130,7 @@ class ContainerInvoker
 
         try {
             return $this->container->get($id);
-        } catch (NotFoundExceptionInterface | ContainerExceptionInterface) {
+        } catch (NotFoundExceptionInterface|ContainerExceptionInterface) {
             return null;
         }
     }
@@ -180,5 +180,7 @@ class ContainerInvoker
         $request->setMeta($current->meta());
         $request->setUri($current->uri());
         $request->setIdentity($current->getIdentity());
+        $request->setInputResponses($current->inputResponses());
+        $request->shareStateWith($current);
     }
 }

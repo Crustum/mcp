@@ -2,7 +2,6 @@
 declare(strict_types=1);
 
 use Cake\Core\Configure;
-use Cake\Datasource\ConnectionManager;
 use Cake\Event\EventManager;
 use Cake\Http\ServerRequest;
 use Cake\ORM\TableRegistry;
@@ -68,6 +67,7 @@ function httpOAuthConfig(array $overrides = []): void
     httpOAuthServerConfig(array_merge([
         'Mcp.redirect_domains' => ['*'],
         'Mcp.custom_schemes' => [],
+        'Mcp.stateless_clients' => false,
         'Mcp.authorization_server' => null,
         'Mcp.oauth.authorization_endpoint' => null,
         'Mcp.oauth.token_endpoint' => null,
@@ -79,39 +79,13 @@ function httpOAuthConfig(array $overrides = []): void
  *
  * @param list<string> $metadataColumns Metadata columns to include
  * @param bool $withScopes Whether to include the scopes column
+ * @param bool $withGrantTypes Whether to include the grant_types column
+ * @param string|null $scopesDefault Default value for the scopes column
  * @return void
  */
-function httpOAuthTable(array $metadataColumns = ['logo_uri', 'client_uri'], bool $withScopes = true): void
+function httpOAuthTable(array $metadataColumns = ['logo_uri', 'client_uri'], bool $withScopes = true, bool $withGrantTypes = true, ?string $scopesDefault = null): void
 {
-    $connection = ConnectionManager::get('test');
-    $connection->execute('DROP TABLE IF EXISTS oauth_clients');
-    TableRegistry::getTableLocator()->clear();
-
-    $extra = '';
-
-    foreach ($metadataColumns as $column) {
-        $extra .= ", {$column} VARCHAR(2048) NULL";
-    }
-
-    if ($withScopes) {
-        $extra .= ', scopes JSON NULL';
-    }
-
-    $connection->execute(
-        "CREATE TABLE oauth_clients (
-            id VARCHAR(36) NOT NULL PRIMARY KEY,
-            owner_id VARCHAR(36) NULL,
-            owner_type VARCHAR(255) NULL,
-            name VARCHAR(255) NOT NULL,
-            secret VARCHAR(255) NULL,
-            provider VARCHAR(255) NULL,
-            redirect_uris TEXT NOT NULL,
-            grant_types TEXT NOT NULL,
-            revoked BOOLEAN NOT NULL DEFAULT 0,
-            created DATETIME NULL,
-            modified DATETIME NULL{$extra}
-        )",
-    );
+    oauthTestCreateClientsTables($metadataColumns, $withScopes, $withGrantTypes, $scopesDefault);
 }
 
 /**
@@ -719,4 +693,329 @@ it('uses configured authorization_server as issuer in authorization server metad
     $body = json_decode((string)$this->response->getBody(), true);
 
     expect($body['issuer'])->toBe('https://auth.example.com');
+});
+
+it('registers a stateless client without storing it', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+
+    $this->post('/oauth/register', [
+        'client_name' => 'Test Client',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        'logo_uri' => 'https://example.com/logo.png',
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['client_id'])->toBeString()
+        ->and(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeTrue()
+        ->and(httpOAuthBody($body))->toMatchArray([
+            'grant_types' => ['authorization_code', 'refresh_token'],
+            'response_types' => ['code'],
+            'redirect_uris' => ['http://localhost:3000/callback'],
+            'scope' => 'mcp:use',
+            'token_endpoint_auth_method' => 'none',
+            'logo_uri' => 'https://example.com/logo.png',
+        ])
+        ->and(httpOAuthCount())->toBe(0);
+
+    $resolved = (new ClientRepository())->find($body['client_id']);
+
+    expect($resolved)->not->toBeNull()
+        ->and($resolved?->get('name'))->toBe('Test Client')
+        ->and($resolved?->get('redirect_uris'))->toBe(['http://localhost:3000/callback'])
+        ->and($resolved?->get('grant_types'))->toBe(['authorization_code', 'refresh_token'])
+        ->and($resolved?->get('logo_uri'))->toBe('https://example.com/logo.png');
+});
+
+it('only passes stateless client metadata the clients table can store', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+    httpOAuthTable(['client_uri']);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['https://example.com/callback'],
+        'logo_uri' => 'https://example.com/logo.png',
+        'client_uri' => 'https://example.com',
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body)->not->toHaveKey('logo_uri')
+        ->and($body['client_uri'])->toBe('https://example.com')
+        ->and(httpOAuthCount())->toBe(0);
+
+    $resolved = (new ClientRepository())->find($body['client_id']);
+
+    expect($resolved?->get('client_uri'))->toBe('https://example.com')
+        ->and($resolved?->get('logo_uri'))->toBeNull();
+});
+
+it('returns stateless redirect uris sent as an object as a list', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['primary' => 'https://example.com/callback'],
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['redirect_uris'])->toBe(['https://example.com/callback'])
+        ->and(httpOAuthCount())->toBe(0);
+
+    $resolved = (new ClientRepository())->find($body['client_id']);
+
+    expect($resolved?->get('name'))->toBe('example.com')
+        ->and($resolved?->get('redirect_uris'))->toBe(['https://example.com/callback']);
+});
+
+it('falls back to stored clients when the scopes column has a default', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+    httpOAuthTable(['logo_uri', 'client_uri'], true, true, '[]');
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeFalse()
+        ->and(httpOAuthCount())->toBe(1);
+});
+
+it('falls back to stored clients when the clients table has no grant types column', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+    httpOAuthTable(['logo_uri', 'client_uri'], true, false);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeFalse()
+        ->and(httpOAuthCount())->toBe(1);
+});
+
+it('falls back to stored clients when clients do not use uuids', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+    Tessera::$clientUuids = false;
+
+    try {
+        $this->post('/oauth/register', [
+            'redirect_uris' => ['http://localhost:3000/callback'],
+        ]);
+    } finally {
+        Tessera::$clientUuids = true;
+    }
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeFalse()
+        ->and(httpOAuthCount())->toBe(1);
+});
+
+it('falls back to stored clients when stateless clients are disabled', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => false]);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeFalse()
+        ->and(httpOAuthCount())->toBe(1);
+});
+
+it('falls back to stored clients when the clients table has creation listeners', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+    Tessera::clientsTable()->getEventManager()->on('Model.beforeSave', static fn(): null => null);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeFalse()
+        ->and(httpOAuthCount())->toBe(1);
+});
+
+it('uses stateless clients when only wildcard table listeners are registered', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+    Tessera::clientsTable()->getEventManager()->on('Model.*', static fn(): null => null);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeTrue()
+        ->and(httpOAuthCount())->toBe(0);
+});
+
+it('registers concrete redirect URIs matching wildcard patterns', function (string $domain, string $redirect): void {
+    httpOAuthConfig(['Mcp.redirect_domains' => [$domain]]);
+
+    $this->post('/oauth/register', ['redirect_uris' => [$redirect]]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['redirect_uris'])->toBe([$redirect])
+        ->and(httpOAuthRow()->get('redirect_uris'))->toBe([$redirect]);
+})->with([
+    'wildcard path' => [
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*',
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123-app_example_com',
+    ],
+    'wildcard host' => [
+        'https://*.example.com/*',
+        'https://tenant.example.com/oauth/callback',
+    ],
+    'wildcard host and path' => [
+        'https://*.example.com/callback-*',
+        'https://tenant.example.com/callback-123',
+    ],
+    'wildcard host without a path' => [
+        'https://*.example.com',
+        'https://tenant.example.com/oauth/callback',
+    ],
+    'wildcard path with a query' => [
+        'https://*.example.com/*',
+        'https://tenant.example.com/oauth/callback?state=1',
+    ],
+    'wildcard host in a different case' => [
+        'https://*.example.com/*',
+        'https://Tenant.Example.com/oauth/callback',
+    ],
+]);
+
+it('rejects redirect URIs outside permitted wildcard patterns', function (string $domain, string $redirect): void {
+    httpOAuthConfig(['Mcp.redirect_domains' => [$domain]]);
+
+    $this->post('/oauth/register', ['redirect_uris' => [$redirect]]);
+
+    $this->assertResponseCode(400);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['error'])->toBe('invalid_redirect_uri')
+        ->and(httpOAuthCount())->toBe(0);
+})->with([
+    'different path' => [
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*',
+        'https://oauth-redirect.googleusercontent.com/r/another-project',
+    ],
+    'configured host suffix appears only in the path' => [
+        'https://*.example.com/*',
+        'https://outside.example/callback.example.com/oauth',
+    ],
+    'configured path suffix appears only in the query' => [
+        'https://example.com/callback-*/finish',
+        'https://example.com/callback-123?next=/finish',
+    ],
+    'dot segments escape the wildcard path' => [
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*',
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1/../../r/other',
+    ],
+    'encoded dot segments escape the wildcard path' => [
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-*',
+        'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1/%2e%2e%2F%2e%2e%2Fr/other',
+    ],
+]);
+
+it('registers a confidential client when a secret auth method is requested', function (string $method): void {
+    $this->post('/oauth/register', [
+        'client_name' => 'Copilot',
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        'token_endpoint_auth_method' => $method,
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['token_endpoint_auth_method'])->toBe($method)
+        ->and($body['client_secret'])->toBeString()->not->toBe('')
+        ->and($body['client_secret_expires_at'])->toBe(0)
+        ->and($body['grant_types'])->toBe(['authorization_code', 'refresh_token'])
+        ->and($this->response->getHeaderLine('Cache-Control'))->toContain('no-store')
+        ->and(httpOAuthCount())->toBe(1);
+
+    $row = httpOAuthRow();
+
+    expect($row->get('secret'))->not->toBe($body['client_secret'])
+        ->and($row->confidential())->toBeTrue();
+})->with(['client_secret_basic', 'client_secret_post']);
+
+it('registers a public client for none, a missing or an unsupported auth method', function (array $request): void {
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        ...$request,
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['token_endpoint_auth_method'])->toBe('none')
+        ->and($body)->not->toHaveKey('client_secret')
+        ->and($body)->not->toHaveKey('client_secret_expires_at');
+})->with([
+    'none' => [['token_endpoint_auth_method' => 'none']],
+    'missing' => [[]],
+    'null' => [['token_endpoint_auth_method' => null]],
+    'unsupported' => [['token_endpoint_auth_method' => 'private_key_jwt']],
+]);
+
+it('stores confidential clients even when stateless clients are available', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        'token_endpoint_auth_method' => 'client_secret_post',
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeFalse()
+        ->and($body['client_secret'])->toBeString()->not->toBe('')
+        ->and(httpOAuthCount())->toBe(1);
+});
+
+it('keeps using stateless clients for public registrations', function (): void {
+    httpOAuthConfig(['Mcp.stateless_clients' => true]);
+
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        'token_endpoint_auth_method' => 'none',
+    ]);
+
+    $this->assertResponseCode(201);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect(str_starts_with($body['client_id'], ClientRepository::STATELESS_PREFIX))->toBeTrue()
+        ->and($body)->not->toHaveKey('client_secret')
+        ->and(httpOAuthCount())->toBe(0);
+});
+
+it('rejects a non-string token endpoint auth method', function (): void {
+    $this->post('/oauth/register', [
+        'redirect_uris' => ['http://localhost:3000/callback'],
+        'token_endpoint_auth_method' => ['client_secret_post'],
+    ]);
+
+    $this->assertResponseCode(400);
+    $body = json_decode((string)$this->response->getBody(), true);
+
+    expect($body['error'])->toBe('invalid_client_metadata')
+        ->and(httpOAuthCount())->toBe(0);
 });

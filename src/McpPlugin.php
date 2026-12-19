@@ -6,24 +6,20 @@ namespace Crustum\Mcp;
 use Cake\Console\CommandCollection;
 use Cake\Container\ContainerInterface;
 use Cake\Core\BasePlugin;
-use Cake\Core\Configure;
 use Cake\Core\PluginApplicationInterface;
 use Cake\Http\MiddlewareQueue;
 use Cake\Log\Engine\FileLog;
 use Cake\Log\Log;
 use Cake\Routing\RouteBuilder;
 use Crustum\Mcp\Client\ClientManager;
-use Crustum\Mcp\Command\McpAppResourceCommand;
 use Crustum\Mcp\Command\McpInspectorCommand;
-use Crustum\Mcp\Command\McpPromptCommand;
-use Crustum\Mcp\Command\McpResourceCommand;
-use Crustum\Mcp\Command\McpServerCommand;
 use Crustum\Mcp\Command\McpStartCommand;
-use Crustum\Mcp\Command\McpToolCommand;
+use Crustum\Mcp\Server\Audit\AuditWriter;
 use Crustum\Mcp\Server\ContainerInvoker;
 use Crustum\Mcp\Server\Middleware\AddAuthorizationFramingHeaders;
 use Crustum\Mcp\Server\Registrar;
 use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\McpContainerBindings;
 use Crustum\Mcp\Support\McpSdk;
 use Crustum\Mcp\Support\OAuthDebugLog;
@@ -85,6 +81,32 @@ class McpPlugin extends BasePlugin
     protected static bool $clientDisconnectRegistered = false;
 
     /**
+     * Create the plugin with optional isolation settings.
+     *
+     * Supported options (all optional, defaults keep backward compatibility):
+     * - `configKey` (alias `config_key`): Configure root, default `Mcp`.
+     * - `commandPrefix` (alias `command_prefix`): console prefix, default `mcp`.
+     * - `bakePrefix` (alias `bake_prefix`): bake prefix, default `mcp`.
+     * - `routes`: standard Cake flag, `false` skips web routes for console-only hosts.
+     *
+     * @param array<string, mixed> $options Plugin options
+     */
+    public function __construct(array $options = [])
+    {
+        $root = $options['configKey'] ?? $options['config_key'] ?? null;
+        $commandPrefix = $options['commandPrefix'] ?? $options['command_prefix'] ?? null;
+        $bakePrefix = $options['bakePrefix'] ?? $options['bake_prefix'] ?? null;
+
+        parent::__construct($options);
+
+        McpConfig::init(
+            is_string($root) ? $root : null,
+            is_string($commandPrefix) ? $commandPrefix : null,
+            is_string($bakePrefix) ? $bakePrefix : null,
+        );
+    }
+
+    /**
      * Bootstrap the plugin.
      *
      * @param \Cake\Core\PluginApplicationInterface $app Application instance
@@ -95,13 +117,7 @@ class McpPlugin extends BasePlugin
     {
         parent::bootstrap($app);
 
-        if (!Configure::check('Mcp')) {
-            if (file_exists(CONFIG . 'mcp.php')) {
-                Configure::load('mcp', 'default');
-            } elseif (file_exists($this->getConfigPath() . 'mcp.php')) {
-                Configure::load('Crustum/Mcp.mcp', 'default', false);
-            }
-        }
+        McpConfig::ensureLoaded($this->getConfigPath() . 'mcp.php');
 
         $app->getEventManager()->on('Application.buildContainer', function ($event): void {
             $container = $event->getData('container');
@@ -139,7 +155,10 @@ class McpPlugin extends BasePlugin
     {
         $container->addShared(ClientManager::class, fn(): ClientManager => ClientManager::getInstance());
         $container->addShared(Registrar::class, fn(): Registrar => Registrar::getInstance());
-        $container->addShared(ClientRepository::class, fn(): ClientRepository => new ClientRepository());
+        if (class_exists(ClientRepository::class)) {
+            $repositoryClass = ClientRepository::class;
+            $container->addShared($repositoryClass, fn(): ClientRepository => new $repositoryClass());
+        }
         $container->addShared(
             McpContainerBindings::SDK,
             static fn(): string => McpSdk::contents(),
@@ -156,7 +175,7 @@ class McpPlugin extends BasePlugin
     #[Override]
     public function routes(RouteBuilder $routes): void
     {
-        $middlewares = Configure::read('Mcp.Middleware', []);
+        $middlewares = McpConfig::read('Middleware', []);
 
         if (is_array($middlewares)) {
             foreach ($middlewares as $alias => $middleware) {
@@ -171,6 +190,12 @@ class McpPlugin extends BasePlugin
                 $class = $middleware['class'] ?? null;
 
                 if (!is_string($class)) {
+                    continue;
+                }
+
+                if (!class_exists($class)) {
+                    OAuthDebugLog::warning('MCP middleware alias [' . $alias . '] skipped: class [' . $class . '] is not installed.');
+
                     continue;
                 }
 
@@ -213,13 +238,8 @@ class McpPlugin extends BasePlugin
     public function console(CommandCollection $commands): CommandCollection
     {
         $commands = parent::console($commands);
-        $commands->add('bake mcp_server', McpServerCommand::class);
-        $commands->add('bake mcp_tool', McpToolCommand::class);
-        $commands->add('bake mcp_prompt', McpPromptCommand::class);
-        $commands->add('bake mcp_resource', McpResourceCommand::class);
-        $commands->add('bake mcp_app_resource', McpAppResourceCommand::class);
-        $commands->add('mcp start', McpStartCommand::class);
-        $commands->add('mcp inspector', McpInspectorCommand::class);
+        $commands->add(McpConfig::command('start'), McpStartCommand::class);
+        $commands->add(McpConfig::command('inspector'), McpInspectorCommand::class);
 
         return $commands;
     }
@@ -245,8 +265,18 @@ class McpPlugin extends BasePlugin
      */
     protected function registerMcpLogger(): void
     {
-        $name = OAuthDebugLog::SCOPE;
+        $this->registerScopedFileLog(OAuthDebugLog::SCOPE);
+        $this->registerScopedFileLog(AuditWriter::SCOPE);
+    }
 
+    /**
+     * Register a FileLog engine for one scope when the host has not.
+     *
+     * @param string $name Log scope and file name
+     * @return void
+     */
+    protected function registerScopedFileLog(string $name): void
+    {
         if (in_array($name, Log::configured(), true)) {
             return;
         }

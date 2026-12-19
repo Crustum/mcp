@@ -3,11 +3,13 @@ declare(strict_types=1);
 
 use Cake\Core\Configure;
 use Crustum\JsonSchema\Contracts\JsonSchema;
+use Crustum\Mcp\Enum\MetaKey;
 use Crustum\Mcp\Request;
 use Crustum\Mcp\Response;
 use Crustum\Mcp\ResponseFactory;
 use Crustum\Mcp\Schema\Implementation;
 use Crustum\Mcp\Server;
+use Crustum\Mcp\Server\Conformance\Tools\ProgressTool;
 use Crustum\Mcp\Server\Methods\CallTool;
 use Crustum\Mcp\Server\ServerContext;
 use Crustum\Mcp\Server\Tool;
@@ -16,6 +18,8 @@ use Crustum\Mcp\Server\Tools\ExecuteTools;
 use Crustum\Mcp\Server\Tools\SearchTools;
 use Crustum\Mcp\Server\Tools\ToolSearch;
 use Crustum\Mcp\Server\Transport\FakeTransporter;
+use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpContainerBindings;
 use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 use Crustum\Mcp\Test\Fixtures\SayHiTool;
@@ -297,6 +301,33 @@ it('counts structured content once against the output limit', function (): void 
     }
 });
 
+it('answers a hidden tool the same way as an unknown one', function (): void {
+    $hiddenTool = new class extends Tool
+    {
+        protected string $name = 'hidden_tool';
+
+        public function shouldRegister(): bool
+        {
+            return false;
+        }
+
+        public function handle(Request $request): Response
+        {
+            return Response::text('secret');
+        }
+    };
+
+    $context = toolSearchContext([$hiddenTool]);
+    $executeTools = toolFromContext($context, 'execute_tools');
+
+    $text = fn(string $name): string => callContextTool($context, $executeTools, [
+        'calls' => [['name' => $name, 'arguments' => []]],
+    ])['payload']['results'][0]['content'][0]['text'];
+
+    expect($text('hidden_tool'))->toBe('Tool [hidden_tool] was not found in the catalog.')
+        ->and($text('no_such_tool'))->toBe('Tool [no_such_tool] was not found in the catalog.');
+});
+
 it('drops the structured content text from streamed tool results', function (): void {
     $streamedTool = new class extends Tool
     {
@@ -323,6 +354,34 @@ it('drops the structured content text from streamed tool results', function (): 
         'isError' => false,
         'structuredContent' => ['count' => 2],
     ]]);
+});
+
+it('does not forward nested progress notifications', function (): void {
+    $context = toolSearchContext([ProgressTool::class]);
+    $executeTools = toolFromContext($context, 'execute_tools');
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'tools/call',
+        'params' => [
+            'name' => $executeTools->name(),
+            'arguments' => ['calls' => [
+                ['name' => 'test_tool_with_progress'],
+                ['name' => 'test_tool_with_progress'],
+            ]],
+            '_meta' => ['progressToken' => 'abc'],
+        ],
+    ]);
+
+    $this->instance('mcp.request', $request->toRequest());
+
+    $responses = array_map(
+        fn(JsonRpcResponse $response): array => $response->toArray(),
+        iterator_to_array((new CallTool())->handle($request, $context)),
+    );
+
+    expect($responses)->toHaveCount(1)
+        ->and(json_decode($responses[0]['result']['content'][0]['text'], true)['ok'])->toBeTrue();
 });
 
 it('stops executing after the first tool error', function (): void {
@@ -463,4 +522,124 @@ it('rejects generated tool name collisions', function (): void {
 
     expect(fn(): mixed => $context->tools())
         ->toThrow(\InvalidArgumentException::class, 'Duplicate server tool name [search_tools].');
+});
+
+class ElicitingCatalogTool extends Tool
+{
+    protected string $name = 'eliciting-catalog-tool';
+
+    protected string $description = 'Asks the user for their name';
+
+    public function handle(Request $request): Response
+    {
+        $response = $request->ask('Your name', fn (JsonSchema $schema): array => [
+            'name' => $schema->string()->required(),
+        ]);
+
+        return Response::text("Hi {$response['name']}");
+    }
+}
+
+class StreamingElicitingCatalogTool extends Tool
+{
+    protected string $name = 'streaming-eliciting-catalog-tool';
+
+    protected string $description = 'Asks the user for their name while streaming';
+
+    public function handle(Request $request): Generator
+    {
+        $response = $request->ask('Your name', fn (JsonSchema $schema): array => [
+            'name' => $schema->string()->required(),
+        ]);
+
+        yield Response::text("Hi {$response['name']}");
+    }
+}
+
+it('fails catalog tools that request user input', function (string $name, array $capabilities): void {
+    $context = toolSearchContext([ElicitingCatalogTool::class, StreamingElicitingCatalogTool::class]);
+    $executeTools = toolFromContext($context, 'execute_tools');
+
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'tools/call',
+        'params' => [
+            'name' => $executeTools->name(),
+            'arguments' => ['calls' => [['name' => $name, 'arguments' => []]]],
+            '_meta' => [MetaKey::CLIENT_CAPABILITIES->value => $capabilities],
+        ],
+    ]);
+
+    McpContainerBindings::bindRequest(ContainerRegistry::getInstance(), $request->toRequest());
+
+    try {
+        $response = (new CallTool())->handle($request, $context);
+        $response = $response instanceof JsonRpcResponse ? $response : array_values(iterator_to_array($response))[0];
+    } finally {
+        McpContainerBindings::releaseRequest(ContainerRegistry::getInstance());
+    }
+
+    $result = $response->toArray()['result'];
+
+    expect($result['isError'])->toBeTrue()
+        ->and($result['content'][0]['text'])->toContain("Tool [{$name}] requested user input, which is not supported through tool search.");
+})->with(['eliciting-catalog-tool', 'streaming-eliciting-catalog-tool'])->with([
+    'with elicitation' => [['elicitation' => ['form' => []]]],
+    'without elicitation' => [[]],
+]);
+
+class FallbackCatalogTool extends Tool
+{
+    protected string $name = 'fallback-catalog-tool';
+
+    protected string $description = 'Asks the user for their name when it can';
+
+    public function handle(Request $request): Response
+    {
+        if (!$request->canAsk()) {
+            return Response::text('Hi stranger');
+        }
+
+        $response = $request->ask('Your name', fn (JsonSchema $schema): array => [
+            'name' => $schema->string()->required(),
+        ]);
+
+        return Response::text("Hi {$response['name']}");
+    }
+}
+
+function executeCatalogTool(string $name): mixed
+{
+    $context = toolSearchContext([FallbackCatalogTool::class]);
+    $executeTools = toolFromContext($context, 'execute_tools');
+
+    $request = JsonRpcRequest::from([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'tools/call',
+        'params' => [
+            'name' => $executeTools->name(),
+            'arguments' => ['calls' => [['name' => $name, 'arguments' => []]]],
+            '_meta' => [MetaKey::CLIENT_CAPABILITIES->value => ['elicitation' => ['form' => []]]],
+        ],
+    ]);
+
+    McpContainerBindings::bindRequest(ContainerRegistry::getInstance(), $request->toRequest());
+
+    try {
+        $response = (new CallTool())->handle($request, $context);
+        $response = $response instanceof JsonRpcResponse ? $response : array_values(iterator_to_array($response))[0];
+    } finally {
+        McpContainerBindings::releaseRequest(ContainerRegistry::getInstance());
+    }
+
+    return $response->toArray()['result'];
+}
+
+it('tells catalog tools they cannot ask so they fall back', function (): void {
+    $result = executeCatalogTool('fallback-catalog-tool');
+
+    expect(json_encode($result))->toContain('Hi stranger')
+        ->not->toContain('requested user input');
 });

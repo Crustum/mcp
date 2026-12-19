@@ -73,6 +73,65 @@ it('accepts a request whose headers mirror the body', function (): void {
     expect($response->getStatusCode())->toBe(200);
 });
 
+it('rejects a base64 name header that decodes to invalid UTF-8', function (): void {
+    $message = callToolMessage();
+
+    $response = validateHeadersPost($message, [
+        ...mcpHeaders($message),
+        'Mcp-Name' => '=?base64?/w==?=',
+    ]);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true)['error'])->toEqual([
+        'code' => -32020,
+        'message' => "Header mismatch: The [Mcp-Name] header value [=?base64?/w==?=] does not match the request body value [{$message['params']['name']}].",
+    ]);
+});
+
+it('rejects a header carrying invalid UTF-8 bytes', function (string $header): void {
+    $message = callToolMessage();
+
+    $response = validateHeadersPost($message, [
+        ...mcpHeaders($message),
+        $header => "\xFF",
+    ]);
+
+    expect($response->getStatusCode())->toBe(400);
+
+    expect(json_decode((string)$response->getBody(), true)['error'])->toEqual([
+        'code' => -32020,
+        'message' => "Header mismatch: The [{$header}] header value contains invalid characters.",
+    ]);
+})->with(['MCP-Protocol-Version', 'Mcp-Method', 'Mcp-Name']);
+
+it('quotes a non-ASCII name header decoded in the mismatch message', function (): void {
+    $message = callToolMessage();
+
+    $response = validateHeadersPost($message, [
+        ...mcpHeaders($message),
+        'Mcp-Name' => '=?base64?SGVsbG8sIOS4lueVjA==?=',
+    ]);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true)['error']['message'])->toBe(
+        "Header mismatch: The [Mcp-Name] header value [Hello, 世界] does not match the request body value [{$message['params']['name']}]."
+    );
+});
+
+it('encodes a decoded name header carrying control characters in the mismatch message', function (): void {
+    $message = callToolMessage();
+
+    $response = validateHeadersPost($message, [
+        ...mcpHeaders($message),
+        'Mcp-Name' => '=?base64?' . base64_encode("a\nb") . '?=',
+    ]);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true)['error']['message'])->toBe(
+        'Header mismatch: The [Mcp-Name] header value [=?base64?' . base64_encode("a\nb") . '?=] does not match the request body value [' . $message['params']['name'] . '].'
+    );
+});
+
 it('rejects a request missing a required header', function (string $header): void {
     $message = callToolMessage();
     $headers = mcpHeaders($message);
@@ -128,6 +187,50 @@ it('decodes a base64 sentinel name header before comparing it', function (): voi
 
     expect($response->getStatusCode())->toBe(200);
 });
+
+it('ignores whitespace surrounding a header value', function (string $header): void {
+    $message = callToolMessage();
+    $headers = mcpHeaders($message);
+
+    $headers[$header] = " \t{$headers[$header]}  ";
+
+    $response = validateHeadersPost($message, $headers);
+
+    expect($response->getStatusCode())->toBe(200);
+})->with(['MCP-Protocol-Version', 'Mcp-Method', 'Mcp-Name']);
+
+it('rejects a request without metadata that sends a stateless protocol version header', function (): void {
+    $message = ['jsonrpc' => '2.0', 'id' => 3, 'method' => 'server/discover', 'params' => []];
+
+    $response = validateHeadersPost($message, mcpHeaders($message));
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true))->toEqual([
+        'jsonrpc' => '2.0',
+        'id' => 3,
+        'error' => [
+            'code' => -32602,
+            'message' => 'Invalid params: The request [_meta] is missing the required [io.modelcontextprotocol/protocolVersion] member.',
+        ],
+    ]);
+});
+
+it('answers the removed lifecycle methods with a 404 on a stateless request', function (string $method): void {
+    $message = [
+        'jsonrpc' => '2.0',
+        'id' => 9,
+        'method' => $method,
+        'params' => ['_meta' => protocolMeta()],
+    ];
+
+    $response = validateHeadersPost($message, mcpHeaders($message));
+
+    expect($response->getStatusCode())->toBe(404);
+    expect(json_decode((string)$response->getBody(), true)['error'])->toEqual([
+        'code' => -32601,
+        'message' => "The method [{$method}] was not found.",
+    ]);
+})->with(['initialize', 'ping']);
 
 it('does not require a name header for methods without a named target', function (): void {
     $message = listToolsMessage();
@@ -232,7 +335,10 @@ it('does not decode the base64 sentinel on headers other than the name', functio
     ]);
 
     expect($response->getStatusCode())->toBe(400);
-    expect(json_decode((string)$response->getBody(), true)['error']['code'])->toBe(-32020);
+    expect(json_decode((string)$response->getBody(), true)['error'])->toEqual([
+        'code' => -32020,
+        'message' => 'Header mismatch: The [Mcp-Method] header value [=?base64?' . base64_encode('tools/call') . '?=] does not match the request body value [tools/call].',
+    ]);
 });
 
 it('answers an internal error with a 500', function (): void {
@@ -298,3 +404,80 @@ it('answers a legacy request carrying an unsupported protocol version header wit
         ],
     ]);
 });
+
+it('answers a legacy request carrying an invalid UTF-8 protocol version header with a 400', function (): void {
+    $message = ['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/list', 'params' => []];
+
+    $response = validateHeadersPost($message, [
+        'MCP-Protocol-Version' => "\xFF",
+    ]);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true))->toEqual([
+        'jsonrpc' => '2.0',
+        'id' => 3,
+        'error' => [
+            'code' => -32022,
+            'message' => 'Unsupported protocol version',
+            'data' => [
+                'supported' => ['2025-11-25', '2025-06-18', '2025-03-26'],
+                'requested' => '=?base64?/w==?=',
+            ],
+        ],
+    ]);
+});
+
+it('rejects a legacy request whose method or name headers do not match the body', function (array $headers, string $error): void {
+    $message = callToolMessage();
+    unset($message['params']['_meta']);
+
+    $response = validateHeadersPost($message, [...$headers, 'MCP-Protocol-Version' => '2025-11-25']);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true)['error'])->toEqual(['code' => -32020, 'message' => $error]);
+})->with([
+    'name' => [['Mcp-Method' => 'tools/call', 'Mcp-Name' => 'other-tool'], 'Header mismatch: The [Mcp-Name] header value [other-tool] does not match the request body value [say-hi-tool].'],
+    'method' => [['Mcp-Method' => 'tools/list'], 'Header mismatch: The [Mcp-Method] header value [tools/list] does not match the request body value [tools/call].'],
+]);
+
+it('serves a legacy request whose method and name headers match the body', function (): void {
+    $message = callToolMessage();
+    unset($message['params']['_meta']);
+
+    $response = validateHeadersPost($message, ['Mcp-Method' => 'tools/call', 'Mcp-Name' => 'say-hi-tool']);
+
+    expect($response->getStatusCode())->toBe(200);
+    expect(json_decode((string)$response->getBody(), true)['result']['content'][0]['text'])->toBe('Hello, John Doe!');
+});
+
+it('validates the name header of task requests against the task id', function (string $method): void {
+    $message = [
+        'jsonrpc' => '2.0',
+        'id' => 7,
+        'method' => $method,
+        'params' => ['taskId' => 'task-123', '_meta' => protocolMeta()],
+    ];
+
+    expect(mcpHeaders($message))->toHaveKey('Mcp-Name', 'task-123');
+
+    $response = validateHeadersPost($message, mcpHeaders($message));
+
+    expect($response->getStatusCode())->toBe(404);
+    expect(json_decode((string)$response->getBody(), true)['error']['code'])->toBe(-32601);
+
+    $response = validateHeadersPost($message, [...mcpHeaders($message), 'Mcp-Name' => 'task-456']);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true)['error'])->toEqual([
+        'code' => -32020,
+        'message' => 'Header mismatch: The [Mcp-Name] header value [task-456] does not match the request body value [task-123].',
+    ]);
+
+    $headers = mcpHeaders($message);
+    unset($headers['Mcp-Name']);
+
+    $response = validateHeadersPost($message, $headers);
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json_decode((string)$response->getBody(), true)['error']['message'])->toBe('Header mismatch: The [Mcp-Name] header is required.');
+})->with(['tasks/get', 'tasks/update', 'tasks/cancel']);

@@ -8,11 +8,11 @@ use Cake\Routing\RouteBuilder;
 use Cake\Routing\Router;
 use Closure;
 use Crustum\Mcp\Client\OAuth\OAuthRouteRegistrar;
+use Crustum\Mcp\Server\OAuth\BackendFactory;
 use Crustum\Mcp\Server\Transport\StdioTransport;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\OAuthDebugLog;
-use Crustum\Tessera\Tessera;
 use RuntimeException;
-use Throwable;
 
 /**
  * Registers MCP servers for local STDIO and HTTP transports.
@@ -23,6 +23,27 @@ class Registrar
      * OAuth scope advertised for MCP client registration and metadata.
      */
     public const OAUTH_SCOPE = 'mcp:use';
+
+    /**
+     * Default OAuth backend (Tessera).
+     */
+    public const BACKEND_TESSERA = 'tessera';
+
+    /**
+     * CakeDC OAuth backend (host-provided cakedc/cakephp-oauth-server).
+     *
+     * Scope registries live with the host issuer there (declared in its own config).
+     */
+    public const BACKEND_CAKEDC = 'cakedc';
+
+    /**
+     * Custom OAuth backend (host-provided issuer with existing clients).
+     *
+     * No private issuer classes are referenced from this plugin; the host
+     * validates tokens with its own middleware and only reuses the metadata
+     * endpoints and scope configuration below.
+     */
+    public const BACKEND_CUSTOM = 'custom';
 
     /**
      * Shared registrar instance.
@@ -86,7 +107,7 @@ class Registrar
      */
     public function configureFromConfigure(): void
     {
-        $localServers = Configure::read('Mcp.local', []);
+        $localServers = McpConfig::read('local', []);
 
         if (is_array($localServers)) {
             foreach ($localServers as $handle => $serverClass) {
@@ -102,7 +123,7 @@ class Registrar
             }
         }
 
-        $webServers = Configure::read('Mcp.Servers', []);
+        $webServers = McpConfig::read('Servers', []);
 
         if (!is_array($webServers)) {
             return;
@@ -182,16 +203,20 @@ class Registrar
         }
 
         $message = sprintf(
-            'MCP web server [%s] has no auth middleware. Set Mcp.Servers.*.middleware ' .
-            '(for example tesseraOAuth) or disable Mcp.require_web_auth_middleware.',
+            'MCP web server [%s] has no auth middleware. Set %s.Servers.*.middleware ' .
+            '(for example tesseraOAuth) or disable %s.require_web_auth_middleware.',
             $uri,
+            McpConfig::root(),
+            McpConfig::root(),
         );
 
-        if (Configure::read('Mcp.require_web_auth_middleware')) {
+        $requireWeb = McpConfig::read('require_web_auth_middleware');
+
+        if ($requireWeb) {
             throw new RuntimeException($message);
         }
 
-        if (Configure::read('debug')) {
+        if (Configure::read('debug') && $requireWeb !== false) {
             OAuthDebugLog::warning($message);
         }
     }
@@ -263,6 +288,10 @@ class Registrar
 
     /**
      * Register OAuth well-known metadata and dynamic client registration routes.
+     *
+     * The DCR route stays connected when `$registration` is true so
+     * unsupported backends answer `501` with a clear message instead of `404`.
+     * Metadata omits `registration_endpoint` when the backend does not support it.
      *
      * @param \Cake\Routing\RouteBuilder $routes Route builder instance
      * @param string $oauthPrefix Prefix for the DCR endpoint (default oauth)
@@ -345,6 +374,45 @@ class Registrar
     }
 
     /**
+     * Resolve the configured OAuth backend.
+     *
+     * Explicit `Mcp.oauth.backend` wins. When null, the backend is
+     * auto-detected by installed packages. Defaults to `tessera` for BC.
+     *
+     * @return string `tessera` by default, `cakedc` or `custom` for host issuers
+     */
+    public static function oauthBackend(): string
+    {
+        return BackendFactory::resolve();
+    }
+
+    /**
+     * Scopes advertised in OAuth metadata.
+     *
+     * Delegates to the configured backend. Tessera defaults to `[mcp:use]`,
+     * CakeDC defaults to scopes of the configured MCP resource.
+     *
+     * @return list<string>
+     */
+    public static function oauthScopes(): array
+    {
+        return BackendFactory::make()->advertisedScopes();
+    }
+
+    /**
+     * Scopes a bearer token must carry to pass MCP route middleware.
+     *
+     * Defaults to the advertised scopes; hosts may set an empty list to
+     * validate the token only and enforce scopes per tool instead.
+     *
+     * @return list<string>
+     */
+    public static function requiredScopes(): array
+    {
+        return BackendFactory::make()->requiredScopes();
+    }
+
+    /**
      * Build OAuth authorization server metadata.
      *
      * @param string $oauthPrefix DCR route prefix
@@ -352,12 +420,15 @@ class Registrar
      */
     public static function authorizationServerMetadata(string $oauthPrefix): array
     {
-        $issuer = Configure::read('Mcp.authorization_server');
+        $issuer = McpConfig::read('authorization_server');
         if (!is_string($issuer) || $issuer === '') {
             $issuer = ServerUrl::current() !== '' ? ServerUrl::current() : Router::url('/', true);
         }
 
         $registerRoute = Router::getRouteCollection()->named()['mcp.oauth.register'] ?? null;
+        if (!BackendFactory::make()->supportsDynamicRegistration()) {
+            $registerRoute = null;
+        }
 
         return array_filter([
             'issuer' => $issuer,
@@ -368,7 +439,7 @@ class Registrar
                 : ServerUrl::forPath(ltrim($registerRoute->template, '/')),
             'response_types_supported' => ['code'],
             'code_challenge_methods_supported' => ['S256'],
-            'scopes_supported' => [self::OAUTH_SCOPE],
+            'scopes_supported' => static::oauthScopes(),
             'grant_types_supported' => ['authorization_code', 'refresh_token'],
             'token_endpoint_auth_methods_supported' => ['none', 'client_secret_basic', 'client_secret_post'],
         ], fn(mixed $value): bool => $value !== null);
@@ -382,7 +453,7 @@ class Registrar
      */
     public static function protectedResourceMetadata(string $path): array
     {
-        $authorizationServer = Configure::read('Mcp.authorization_server');
+        $authorizationServer = McpConfig::read('authorization_server');
         if (!is_string($authorizationServer) || $authorizationServer === '') {
             $authorizationServer = ServerUrl::current() !== '' ? ServerUrl::current() : Router::url('/', true);
         }
@@ -390,29 +461,21 @@ class Registrar
         return [
             'resource' => ServerUrl::forPath($path),
             'authorization_servers' => [$authorizationServer],
-            'scopes_supported' => [self::OAUTH_SCOPE],
+            'scopes_supported' => static::oauthScopes(),
         ];
     }
 
     /**
-     * Ensure the MCP OAuth scope is registered with Tessera.
+     * Ensure the MCP OAuth scope is registered with the backend.
+     *
+     * No-op for non-Tessera backends: scope registries live with the
+     * host issuer there (declared in its own config).
      *
      * @return array<string, string>
      */
     public static function ensureMcpScope(): array
     {
-        if (!class_exists(Tessera::class)) {
-            return [];
-        }
-
-        $current = Tessera::$scopes;
-
-        if (!array_key_exists(self::OAUTH_SCOPE, $current)) {
-            $current[self::OAUTH_SCOPE] = 'Use MCP server';
-            Tessera::tokensCan($current);
-        }
-
-        return $current;
+        return BackendFactory::make()->ensureScope();
     }
 
     /**
@@ -540,39 +603,27 @@ class Registrar
     /**
      * Resolve the authorization endpoint URL.
      *
+     * Explicit `Mcp.oauth.authorization_endpoint` always wins. Otherwise
+     * delegates to the configured backend.
+     *
      * @return string
      */
     protected static function authorizationEndpoint(): string
     {
-        $override = Configure::read('Mcp.oauth.authorization_endpoint');
-        if (is_string($override) && $override !== '') {
-            return $override;
-        }
-
-        try {
-            return Router::url(['_name' => 'tessera:authorizations.authorize'], true);
-        } catch (Throwable) {
-            return ServerUrl::forPath('oauth/authorize');
-        }
+        return BackendFactory::make()->authorizationEndpoint();
     }
 
     /**
      * Resolve the token endpoint URL.
      *
+     * Explicit `Mcp.oauth.token_endpoint` always wins. Otherwise
+     * delegates to the configured backend.
+     *
      * @return string
      */
     protected static function tokenEndpoint(): string
     {
-        $override = Configure::read('Mcp.oauth.token_endpoint');
-        if (is_string($override) && $override !== '') {
-            return $override;
-        }
-
-        try {
-            return Router::url(['_name' => 'tessera:token'], true);
-        } catch (Throwable) {
-            return ServerUrl::forPath('oauth/token');
-        }
+        return BackendFactory::make()->tokenEndpoint();
     }
 
     /**

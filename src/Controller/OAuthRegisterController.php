@@ -3,15 +3,23 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Controller;
 
-use Cake\Core\Configure;
 use Cake\Http\Response;
+use Cake\ORM\Behavior\TimestampBehavior;
+use Cake\ORM\Table;
 use Cake\Validation\Validator;
+use Closure;
 use Crustum\Mcp\Server\Registrar;
 use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\OAuthDebugLog;
+use Crustum\Mcp\Support\Str;
 use Crustum\Tessera\ClientRepository;
 use Crustum\Tessera\Model\Entity\Client;
 use Crustum\Tessera\Tessera;
+use ReflectionClass;
+use ReflectionFunction;
+use ReflectionMethod;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -20,12 +28,31 @@ use Throwable;
 class OAuthRegisterController extends AppController
 {
     /**
-     * Register a new public OAuth client for a third-party MCP application.
+     * Register a new OAuth client for a third-party MCP application.
+     *
+     * Dynamic registration mints Tessera clients, so it is only available
+     * with the `tessera` backend. CakeDC owns DCR itself, custom issuers
+     * manage clients in their own storage.
      *
      * @return \Cake\Http\Response
      */
     public function register(): Response
     {
+        $backend = Registrar::oauthBackend();
+        if ($backend === Registrar::BACKEND_CAKEDC) {
+            return $this->json([
+                'error' => 'server_error',
+                'error_description' => 'Dynamic client registration is owned by CakeDC. Manage clients with bin/cake oauth client add.',
+            ], 501);
+        }
+
+        if ($backend !== Registrar::BACKEND_TESSERA) {
+            return $this->json([
+                'error' => 'server_error',
+                'error_description' => 'Dynamic client registration is only available with the tessera backend.',
+            ], 501);
+        }
+
         $data = (array)$this->request->getData();
         $validator = $this->createValidator();
         $errors = $validator->validate($data);
@@ -47,14 +74,35 @@ class OAuthRegisterController extends AppController
         }
 
         $clients = $this->clientRepository();
+        $redirectUris = array_values(array_map(strval(...), (array)($data['redirect_uris'] ?? [])));
+
+        $requestedMethod = $data['token_endpoint_auth_method'] ?? null;
+        $authMethod = in_array($requestedMethod, ['client_secret_basic', 'client_secret_post'], true)
+            ? $requestedMethod
+            : 'none';
+        $confidential = $authMethod !== 'none';
 
         try {
+            $statelessClient = $confidential ? null : $this->statelessClientModel($clients);
+
+            if ($statelessClient instanceof Client) {
+                return $this->registerStatelessClient($clients, $statelessClient, $data, $redirectUris);
+            }
+
             $client = $clients->createAuthorizationCodeGrantClient(
                 name: $this->resolveClientName($data),
-                redirectUris: array_values(array_map(strval(...), (array)($data['redirect_uris'] ?? []))),
-                confidential: false,
+                redirectUris: $redirectUris,
+                confidential: $confidential,
                 enableDeviceFlow: false,
             );
+
+            $secret = $client->get('plainSecret');
+
+            if ($confidential && (!is_string($secret) || $secret === '')) {
+                Tessera::clientsTable()->delete($client);
+
+                throw new RuntimeException('The client repository did not return a plain client secret.');
+            }
 
             $this->grantMcpScope($client);
 
@@ -74,9 +122,188 @@ class OAuthRegisterController extends AppController
             'response_types' => ['code'],
             'redirect_uris' => $client->redirect_uris,
             'scope' => Registrar::OAUTH_SCOPE,
-            'token_endpoint_auth_method' => 'none',
+            'token_endpoint_auth_method' => $authMethod,
+            ...($confidential ? ['client_secret' => $secret, 'client_secret_expires_at' => 0] : []),
             ...$metadata,
+        ], 201)->withHeader('Cache-Control', 'no-store');
+    }
+
+    /**
+     * Resolve the client model when stateless registration is available.
+     *
+     * @param mixed $clients Client repository
+     * @return \Crustum\Tessera\Model\Entity\Client|null
+     */
+    protected function statelessClientModel(mixed $clients): ?Client
+    {
+        if (
+            !(bool)McpConfig::read('stateless_clients', true)
+            || !is_object($clients)
+            || !method_exists($clients, 'createStatelessAuthorizationCodeGrantClient')
+            || $this->customizesClientCreation($clients)
+            || !class_exists(Tessera::class)
+            || !Tessera::$clientUuids
+        ) {
+            return null;
+        }
+
+        $client = Tessera::client();
+        $schema = Tessera::clientsTable()->getSchema();
+        $scopesColumn = $schema->getColumn('scopes');
+
+        if (
+            !in_array('grant_types', $schema->columns(), true)
+            || $this->hasDefaultClientScopes($client, $scopesColumn['default'] ?? null)
+            || $this->hasClientCreationListeners()
+        ) {
+            return null;
+        }
+
+        return $client;
+    }
+
+    /**
+     * Register a client without storing it.
+     *
+     * @param \Crustum\Tessera\ClientRepository $clients Client repository
+     * @param \Crustum\Tessera\Model\Entity\Client $client Client model instance
+     * @param array<string, mixed> $validated Validated registration payload
+     * @param list<string> $redirectUris Normalized redirect URIs
+     * @return \Cake\Http\Response
+     */
+    protected function registerStatelessClient(ClientRepository $clients, Client $client, array $validated, array $redirectUris): Response
+    {
+        $supported = $this->supportedMetadataColumns($client);
+        $metadata = array_filter(array_intersect_key($validated, array_flip($supported)));
+
+        $clientId = $clients->createStatelessAuthorizationCodeGrantClient(
+            $this->resolveClientName($validated),
+            $redirectUris,
+            $metadata,
+        );
+
+        $client->setPatchable(array_keys($metadata), true);
+
+        $entity = Tessera::clientsTable()->patchEntity($client, $metadata);
+        $responseMetadata = array_filter(array_intersect_key($entity->toArray(), array_flip($supported)));
+
+        return $this->json([
+            'client_id' => $clientId,
+            'grant_types' => ['authorization_code', 'refresh_token'],
+            'response_types' => ['code'],
+            'redirect_uris' => $redirectUris,
+            'scope' => Registrar::OAUTH_SCOPE,
+            'token_endpoint_auth_method' => 'none',
+            ...$responseMetadata,
         ], 201);
+    }
+
+    /**
+     * Whether the repository customizes client creation.
+     *
+     * @param object|string $clients Client repository instance or class name
+     * @return bool
+     */
+    protected function customizesClientCreation(object|string $clients): bool
+    {
+        foreach (['createAuthorizationCodeGrantClient', 'create'] as $method) {
+            if (!method_exists($clients, $method)) {
+                continue;
+            }
+
+            if ((new ReflectionMethod($clients, $method))->class !== ClientRepository::class) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether clients carry default scopes a stateless client would lose.
+     *
+     * @param \Crustum\Tessera\Model\Entity\Client $client Client model instance
+     * @param mixed $default Scopes column default
+     * @return bool
+     */
+    protected function hasDefaultClientScopes(Client $client, mixed $default): bool
+    {
+        if ($client->get('scopes') !== null) {
+            return true;
+        }
+
+        if (!is_string($default)) {
+            return false;
+        }
+
+        $value = strtolower(trim($default, " \t\n\r()"));
+        $separator = strpos($value, '::');
+
+        if ($separator !== false) {
+            $value = substr($value, 0, $separator);
+        }
+
+        return !in_array($value, ['', 'null'], true);
+    }
+
+    /**
+     * Whether the clients table has custom creation listeners.
+     *
+     * @return bool
+     */
+    protected function hasClientCreationListeners(): bool
+    {
+        $table = Tessera::clientsTable();
+        $manager = $table->getEventManager();
+
+        foreach (['Model.beforeSave', 'Model.afterSave'] as $event) {
+            foreach ($manager->listeners($event) as $listener) {
+                if (!$this->isDefaultClientListener($listener, $table)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a table listener is one of the clients table defaults.
+     *
+     * @param mixed $listener Event listener
+     * @param \Cake\ORM\Table $table Clients table
+     * @return bool
+     */
+    protected function isDefaultClientListener(mixed $listener, Table $table): bool
+    {
+        if (is_array($listener) && isset($listener['callable'])) {
+            $listener = $listener['callable'];
+        }
+
+        if ($listener === $table || $listener instanceof TimestampBehavior) {
+            return true;
+        }
+
+        if (is_array($listener) && isset($listener[0])) {
+            return $listener[0] === $table || $listener[0] instanceof TimestampBehavior;
+        }
+
+        if ($listener instanceof Closure) {
+            $scope = (new ReflectionFunction($listener))->getClosureScopeClass();
+
+            return $scope instanceof ReflectionClass && (
+                $scope->name === TimestampBehavior::class
+                || is_a($scope->name, Table::class, true)
+            );
+        }
+
+        if (is_string($listener) && str_contains($listener, '::')) {
+            $class = substr($listener, 0, strpos($listener, '::'));
+
+            return $class === TimestampBehavior::class || is_a($class, Table::class, true);
+        }
+
+        return false;
     }
 
     /**
@@ -122,7 +349,7 @@ class OAuthRegisterController extends AppController
         }
 
         $table = Tessera::clientsTable();
-        $supported = array_values(array_intersect(['logo_uri', 'client_uri'], $table->getSchema()->columns()));
+        $supported = $this->supportedMetadataColumns($client);
 
         if ($supported === []) {
             return [];
@@ -147,6 +374,20 @@ class OAuthRegisterController extends AppController
     }
 
     /**
+     * Metadata columns the clients table supports.
+     *
+     * @param \Crustum\Tessera\Model\Entity\Client $client Client model instance
+     * @return list<string>
+     */
+    protected function supportedMetadataColumns(Client $client): array
+    {
+        return array_values(array_intersect(
+            ['logo_uri', 'client_uri'],
+            Tessera::clientsTable()->getSchema()->columns(),
+        ));
+    }
+
+    /**
      * Resolve the client name, falling back to the redirect host or a default.
      *
      * @param array<string, mixed> $data Validated registration payload
@@ -162,7 +403,8 @@ class OAuthRegisterController extends AppController
             return $data['name'];
         }
 
-        $firstRedirect = (string)(($data['redirect_uris'][0] ?? ''));
+        $redirectUris = array_values((array)($data['redirect_uris'] ?? []));
+        $firstRedirect = (string)($redirectUris[0] ?? '');
         $host = parse_url($firstRedirect, PHP_URL_HOST);
 
         return is_string($host) && $host !== '' ? $host : 'MCP Client';
@@ -209,6 +451,10 @@ class OAuthRegisterController extends AppController
                     return true;
                 },
             ]);
+
+        $validator
+            ->allowEmptyString('token_endpoint_auth_method')
+            ->scalar('token_endpoint_auth_method');
 
         foreach (['logo_uri', 'client_uri'] as $field) {
             $validator
@@ -258,7 +504,7 @@ class OAuthRegisterController extends AppController
             return true;
         }
 
-        $domains = Configure::read('Mcp.redirect_domains', []);
+        $domains = McpConfig::read('redirect_domains', []);
         if (is_array($domains) && in_array('*', $domains, true)) {
             return true;
         }
@@ -267,10 +513,8 @@ class OAuthRegisterController extends AppController
             return true;
         }
 
-        foreach ($this->allowedDomains() as $domain) {
-            if (str_starts_with($value, $domain)) {
-                return true;
-            }
+        if ($this->matchesRedirectDomain($value)) {
+            return true;
         }
 
         return "{$attribute} is not a permitted redirect domain.";
@@ -298,7 +542,7 @@ class OAuthRegisterController extends AppController
             return filter_var($value, FILTER_VALIDATE_URL) !== false;
         }
 
-        $allowedSchemes = Configure::read('Mcp.custom_schemes', []);
+        $allowedSchemes = McpConfig::read('custom_schemes', []);
         if (!is_array($allowedSchemes)) {
             return false;
         }
@@ -332,7 +576,7 @@ class OAuthRegisterController extends AppController
      */
     protected function allowedDomains(): array
     {
-        $allowedDomains = Configure::read('Mcp.redirect_domains', []);
+        $allowedDomains = McpConfig::read('redirect_domains', []);
         if (!is_array($allowedDomains)) {
             return [];
         }
@@ -347,14 +591,57 @@ class OAuthRegisterController extends AppController
                 continue;
             }
 
-            if ($domain === '*') {
-                continue;
-            }
-
-            $normalized[] = str_ends_with($domain, '/') ? $domain : "{$domain}/";
+            $normalized[] = str_contains($domain, '*') || str_ends_with($domain, '/') ? $domain : "{$domain}/";
         }
 
         return $normalized;
+    }
+
+    /**
+     * Whether the redirect URI matches an allowed domain or wildcard pattern.
+     *
+     * @param string $value Redirect URI
+     * @return bool
+     */
+    protected function matchesRedirectDomain(string $value): bool
+    {
+        $redirect = parse_url($value);
+
+        if (!is_array($redirect)) {
+            return false;
+        }
+
+        foreach ($this->allowedDomains() as $domain) {
+            if (!str_contains($domain, '*')) {
+                if (str_starts_with($value, $domain)) {
+                    return true;
+                }
+
+                continue;
+            }
+
+            $pattern = parse_url($domain);
+
+            if (!is_array($pattern) || !isset($pattern['host'], $redirect['host'])) {
+                continue;
+            }
+
+            $path = $redirect['path'] ?? '';
+
+            $rest = ['host' => true, 'path' => true, 'query' => true];
+
+            if (
+                Str::is($pattern['host'], $redirect['host'], ignoreCase: true)
+                && Str::is($pattern['path'] ?? '*', $path)
+                && Str::is($pattern['query'] ?? '*', $redirect['query'] ?? '')
+                && preg_match('#(^|[/\\\\])\.\.?([/\\\\]|$)#', rawurldecode($path)) === 0
+                && array_diff_key($pattern, $rest) === array_diff_key($redirect, $rest)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -364,7 +651,7 @@ class OAuthRegisterController extends AppController
      */
     protected function hasLocalhostDomain(): bool
     {
-        $domains = Configure::read('Mcp.redirect_domains', []);
+        $domains = McpConfig::read('redirect_domains', []);
         if (!is_array($domains)) {
             return false;
         }

@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake\Support;
 
 use Bake\Command\BakeCommand;
 use Bake\Utility\TemplateRenderer;
@@ -25,7 +25,7 @@ abstract class McpBakeCommand extends BakeCommand
         $this->extractCommonProperties($this->args);
         $name = $this->args->getArgumentAt(0);
         if (empty($name)) {
-            $this->io->err('<error>You must provide a class name.</error>');
+            $this->io->error('You must provide a class name.');
             $this->io->out('Example: bin/cake ' . static::defaultName() . ' ExampleName');
 
             return static::CODE_ERROR;
@@ -34,7 +34,7 @@ abstract class McpBakeCommand extends BakeCommand
         $name = $this->getNameWithoutPrefix($name);
         $content = $this->getContent($name);
         if (empty($content)) {
-            $this->io->err("<warning>No generated content for '{$name}', not generating template.</warning>");
+            $this->io->warning("No generated content for '{$name}', not generating template.");
 
             return static::CODE_ERROR;
         }

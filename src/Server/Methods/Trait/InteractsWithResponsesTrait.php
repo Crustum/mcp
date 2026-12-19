@@ -7,6 +7,7 @@ use Authentication\Authenticator\UnauthenticatedException;
 use Cake\Collection\Collection;
 use Cake\Core\Configure;
 use Cake\Http\Exception\ForbiddenException;
+use Crustum\Mcp\Exception\InputRequiredException;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Exception\ValidationException;
 use Crustum\Mcp\Response;
@@ -75,8 +76,20 @@ trait InteractsWithResponsesTrait
                     /** @var \Crustum\Mcp\Server\Content\Notification $content */
                     $content = $response->content();
 
+                    $notification = $content->toArray();
+
+                    if ($notification['method'] === 'notifications/progress') {
+                        $progressToken = $request->meta()['progressToken'] ?? null;
+
+                        if (!is_string($progressToken) && !is_int($progressToken)) {
+                            continue;
+                        }
+
+                        $notification['params'] = ['progressToken' => $progressToken, ...array_diff_key($notification['params'], ['progressToken' => true])];
+                    }
+
                     yield JsonRpcResponse::notification(
-                        ...$content->toArray(),
+                        ...$notification,
                     );
 
                     continue;
@@ -84,6 +97,10 @@ trait InteractsWithResponsesTrait
 
                 $pendingResponses[] = $response;
             }
+        } catch (InputRequiredException $inputRequiredException) {
+            yield $inputRequiredException->toJsonRpcResponse($request);
+
+            return;
         } catch (Throwable $throwable) {
             if ($this instanceof Errable) {
                 yield $this->toJsonRpcResponse(
@@ -113,6 +130,8 @@ trait InteractsWithResponsesTrait
     {
         try {
             return $handler();
+        } catch (InputRequiredException $inputRequiredException) {
+            throw $inputRequiredException;
         } catch (Throwable $throwable) {
             if ($this instanceof Errable) {
                 return $this->toErrorResponse($throwable);

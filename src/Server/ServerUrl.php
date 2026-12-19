@@ -6,6 +6,7 @@ namespace Crustum\Mcp\Server;
 use Cake\Core\Configure;
 use Cake\Http\ServerRequest;
 use Cake\Routing\Router;
+use Crustum\Mcp\Support\McpConfig;
 
 /**
  * Resolves the current MCP server URL for UI metadata.
@@ -40,7 +41,7 @@ final class ServerUrl
         }
 
         $candidates = [
-            Configure::read('Mcp.base_url'),
+            McpConfig::read('base_url'),
             Configure::read('App.fullBaseUrl'),
             Configure::read('App.url'),
             env('APP_FULL_BASE_URL'),

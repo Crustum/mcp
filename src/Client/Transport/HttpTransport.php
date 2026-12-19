@@ -192,9 +192,18 @@ class HttpTransport implements Transport, UsesProtocol
                     'Content-Type' => 'application/json',
                 ]),
                 'timeout' => $this->timeoutSeconds,
+                'redirect' => false,
             ]);
         } catch (NetworkException $networkException) {
             $this->failWith("HTTP request to [{$this->url}] failed: {$networkException->getMessage()}");
+        }
+
+        if ($response->isRedirect()) {
+            $this->reset();
+
+            throw new TransportException(
+                "The endpoint [{$this->url}] responded with a redirect [{$response->getStatusCode()}], which is not followed.",
+            );
         }
 
         $this->captureSessionId($response);
@@ -499,6 +508,7 @@ class HttpTransport implements Transport, UsesProtocol
             $this->client()->delete($this->url, [], [
                 'headers' => $this->headers(),
                 'timeout' => $this->timeoutSeconds,
+                'redirect' => false,
             ]);
         } catch (Throwable) {
         }

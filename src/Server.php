@@ -4,10 +4,12 @@ declare(strict_types=1);
 namespace Crustum\Mcp;
 
 use Cake\Core\Configure;
+use Cake\Log\Log;
 use Crustum\Mcp\Enum\ErrorCode;
 use Crustum\Mcp\Enum\Extension;
 use Crustum\Mcp\Enum\MetaKey;
 use Crustum\Mcp\Enum\ProtocolVersion;
+use Crustum\Mcp\Exception\InputRequiredException;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Schema\Implementation;
 use Crustum\Mcp\Server\AppResource;
@@ -15,17 +17,22 @@ use Crustum\Mcp\Server\Attributes\Cacheable;
 use Crustum\Mcp\Server\Attributes\Instructions;
 use Crustum\Mcp\Server\Attributes\Name;
 use Crustum\Mcp\Server\Attributes\Version;
+use Crustum\Mcp\Server\Audit\AuditSettings;
+use Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface;
+use Crustum\Mcp\Server\Authorization\ToolGate;
 use Crustum\Mcp\Server\Contracts\Transport;
 use Crustum\Mcp\Server\McpRequestBuilder;
 use Crustum\Mcp\Server\Methods\CallTool;
 use Crustum\Mcp\Server\Methods\CompletionComplete;
 use Crustum\Mcp\Server\Methods\Discover;
 use Crustum\Mcp\Server\Methods\GetPrompt;
+use Crustum\Mcp\Server\Methods\GetSkill;
 use Crustum\Mcp\Server\Methods\Initialize;
 use Crustum\Mcp\Server\Methods\Listen;
 use Crustum\Mcp\Server\Methods\ListPrompts;
 use Crustum\Mcp\Server\Methods\ListResources;
 use Crustum\Mcp\Server\Methods\ListResourceTemplates;
+use Crustum\Mcp\Server\Methods\ListSkills;
 use Crustum\Mcp\Server\Methods\ListTools;
 use Crustum\Mcp\Server\Methods\Ping;
 use Crustum\Mcp\Server\Methods\ReadResource;
@@ -35,12 +42,16 @@ use Crustum\Mcp\Server\Testing\PendingTestResponse;
 use Crustum\Mcp\Server\Testing\TestListResponse;
 use Crustum\Mcp\Server\Testing\TestResponse;
 use Crustum\Mcp\Server\Trait\HasIconsTrait;
+use Crustum\Mcp\Server\Transport\HttpTransport;
+use Crustum\Mcp\Server\Transport\StdioTransport;
 use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\McpContainerBindings;
 use Crustum\Mcp\Transport\JsonRpcNotification;
 use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 use InvalidArgumentException;
+use JsonException;
 use Throwable;
 
 /**
@@ -73,6 +84,8 @@ abstract class Server
         'resources/list',
         'resources/templates/list',
         'resources/read',
+        'skills/list',
+        'skills/get',
     ];
 
     /**
@@ -91,6 +104,44 @@ abstract class Server
     protected string $instructions = <<<'MARKDOWN'
         This MCP server lets AI agents interact with this CakePHP application.
     MARKDOWN;
+
+    /**
+     * Tool authorizer for this server (instance or class-string).
+     *
+     * Null falls back to the shared `Mcp.authorization.authorizer` config,
+     * then to allow-all. Each named server carries its own gate.
+     *
+     * @var \Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface|string|null
+     */
+    protected ToolAuthorizerInterface|string|null $authorizer = null;
+
+    /**
+     * Audit settings for this server.
+     *
+     * Override to enable auditing; the base implementation disables it.
+     * Resolved over shared `Mcp.audit` knob defaults at dispatch time.
+     *
+     * @return \Crustum\Mcp\Server\Audit\AuditSettings|null
+     */
+    public static function auditSettings(): ?AuditSettings
+    {
+        return null;
+    }
+
+    /**
+     * Get the audit settings declared for a server class.
+     *
+     * @param class-string<\Crustum\Mcp\Server> $serverClass Server class name
+     * @return \Crustum\Mcp\Server\Audit\AuditSettings|null
+     */
+    public static function auditSettingsFor(string $serverClass): ?AuditSettings
+    {
+        if (!is_subclass_of($serverClass, self::class) && $serverClass !== self::class) {
+            return null;
+        }
+
+        return AuditSettings::resolve($serverClass::auditSettings());
+    }
 
     /**
      * @var array<int, string>
@@ -133,6 +184,11 @@ abstract class Server
      * @var array<int, \Crustum\Mcp\Server\Prompt|class-string<\Crustum\Mcp\Server\Prompt>>
      */
     protected array $prompts = [];
+
+    /**
+     * @var array<int, \Crustum\Mcp\Server\Skill|class-string<\Crustum\Mcp\Server\Skill>|string>
+     */
+    protected array $skills = [];
 
     /**
      * @var int
@@ -217,8 +273,28 @@ abstract class Server
     {
         $this->boot();
         $this->detectUiCapability();
+        $this->detectSkillsCapability();
 
         $this->transport->onReceive($this->handle(...));
+    }
+
+    /**
+     * Whether dispatches on this server skip the tool gate.
+     *
+     * Explicit `Mcp.authorization.trusted` wins; otherwise local STDIO
+     * transports are trusted and HTTP transports are not.
+     *
+     * @return bool
+     */
+    protected function resolveTrusted(): bool
+    {
+        $configured = McpConfig::read('authorization.trusted');
+
+        if (is_bool($configured)) {
+            return $configured;
+        }
+
+        return $this->transport instanceof StdioTransport;
     }
 
     /**
@@ -248,7 +324,11 @@ abstract class Server
                 throw new JsonRpcException('Parse error: Invalid JSON was received by the server.', ErrorCode::PARSE_ERROR->value);
             }
 
-            $request = is_array($jsonRequest) && array_key_exists('id', $jsonRequest)
+            if (!is_array($jsonRequest) || ($jsonRequest !== [] && array_is_list($jsonRequest))) {
+                throw new JsonRpcException('Invalid Request: The request must be a JSON object.', ErrorCode::INVALID_REQUEST->value);
+            }
+
+            $request = array_key_exists('id', $jsonRequest)
                 ? JsonRpcRequest::from($jsonRequest)
                 : JsonRpcNotification::from($jsonRequest);
 
@@ -262,7 +342,7 @@ abstract class Server
                 $this->validateProtocolMeta($request, $context);
             }
 
-            if (!isset($this->methods[$request->method])) {
+            if (!$this->implementsMethod($request)) {
                 throw new JsonRpcException(
                     "The method [{$request->method}] was not found.",
                     ErrorCode::METHOD_NOT_FOUND->value,
@@ -284,6 +364,16 @@ abstract class Server
                 'Something went wrong while processing the request.',
             ), $context);
         }
+    }
+
+    /**
+     * Get the tool authorizer configured for this server.
+     *
+     * @return \Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface|string|null
+     */
+    public function authorizer(): ToolAuthorizerInterface|string|null
+    {
+        return $this->authorizer;
     }
 
     /**
@@ -311,7 +401,32 @@ abstract class Server
             tools: $this->tools,
             resources: $this->resources,
             prompts: $this->prompts,
+            authorizer: ToolGate::resolveAuthorizer($this->authorizer()),
+            trusted: $this->resolveTrusted(),
+            audit: AuditSettings::resolve(static::auditSettings()),
+            headers: $this->transport instanceof HttpTransport ? $this->transport->headers() : null,
+            skills: $this->skills,
         );
+    }
+
+    /**
+     * Determine whether the server implements a JSON-RPC method for a request.
+     *
+     * The legacy lifecycle methods are only served to legacy clients; modern
+     * stateless requests addressing them answer with method-not-found.
+     *
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
+     * @return bool
+     */
+    protected function implementsMethod(JsonRpcRequest $request): bool
+    {
+        $handler = $this->methods[$request->method] ?? null;
+
+        if ($handler === null) {
+            return false;
+        }
+
+        return $request->isLegacy() || !in_array($handler, [Initialize::class, Ping::class], true);
     }
 
     /**
@@ -402,18 +517,36 @@ abstract class Server
      */
     protected function send(JsonRpcResponse $response, ServerContext $context, ?JsonRpcRequest $request = null): void
     {
-        if ($request instanceof JsonRpcRequest && array_key_exists('result', $response->content)) {
+        if ($request instanceof JsonRpcRequest && !$request->isLegacy() && array_key_exists('result', $response->content)) {
             $result = (array)$response->content['result'];
             $result['_meta'][MetaKey::SERVER_INFO->value] = $context->implementation->toArray();
 
+            $resultType = $result['resultType'] ?? 'complete';
+
             $response->content['result'] = [
-                'resultType' => 'complete',
-                ...$this->resolveCacheHints($request, $context),
+                'resultType' => $resultType,
+                ...($resultType === 'complete' ? $this->resolveCacheHints($request, $context) : []),
                 ...$result,
             ];
         }
 
-        $this->transport->send($response->toJson());
+        try {
+            $message = $response->toJson();
+        } catch (JsonException $jsonException) {
+            Log::error($jsonException->getMessage(), ['exception' => $jsonException]);
+
+            if (!array_key_exists('id', $response->content)) {
+                return;
+            }
+
+            $message = JsonRpcResponse::error(
+                $response->content['id'],
+                ErrorCode::INTERNAL_ERROR->value,
+                Configure::read('debug') ? $jsonException->getMessage() : 'Something went wrong while processing the request.',
+            )->toJson();
+        }
+
+        $this->transport->send($message);
     }
 
     /**
@@ -490,11 +623,13 @@ abstract class Server
             : new $methodClassName();
 
         McpRequestBuilder::usingHttpRequest($this->transport->httpRequest());
-        $mcpRequest = McpRequestBuilder::build($request);
+        $mcpRequest = McpRequestBuilder::build($request->forServer(static::class));
         McpContainerBindings::bindRequest($container, $mcpRequest);
 
         try {
             return $methodClass->handle($request, $context);
+        } catch (InputRequiredException $inputRequiredException) {
+            return $inputRequiredException->toJsonRpcResponse($request);
         } finally {
             McpContainerBindings::releaseRequest($container);
             McpRequestBuilder::reset();
@@ -533,6 +668,23 @@ abstract class Server
                 return;
             }
         }
+    }
+
+    /**
+     * Detect and register the Skills extension when skills are present.
+     *
+     * @return void
+     */
+    protected function detectSkillsCapability(): void
+    {
+        if ($this->skills === []) {
+            return;
+        }
+
+        $this->extensions[] = Extension::Skills;
+        $this->capabilities[self::CAPABILITY_RESOURCES] ??= (object)[];
+        $this->methods['skills/list'] = ListSkills::class;
+        $this->methods['skills/get'] = GetSkill::class;
     }
 
     /**

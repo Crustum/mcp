@@ -9,6 +9,7 @@ use Crustum\Mcp\Client\Contracts\Method;
 use Crustum\Mcp\Client\Contracts\Transport;
 use Crustum\Mcp\Enum\CacheScope;
 use Crustum\Mcp\Server;
+
 use function array_diff_key;
 use function array_flip;
 use function array_intersect_key;

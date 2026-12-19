@@ -95,6 +95,22 @@ class HttpTransport implements Transport
     }
 
     /**
+     * Get the incoming HTTP headers mapped by header name.
+     *
+     * @return array<string, string>
+     */
+    public function headers(): array
+    {
+        $headers = [];
+
+        foreach ($this->request->getHeaders() as $name => $values) {
+            $headers[$name] = $this->request->getHeaderLine($name);
+        }
+
+        return $headers;
+    }
+
+    /**
      * Read the raw JSON-RPC request body.
      *
      * Prefer already-parsed body data: Cake `BodyParserMiddleware` consumes the

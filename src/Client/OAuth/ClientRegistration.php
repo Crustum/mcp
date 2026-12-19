@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Client\OAuth;
 
+use Crustum\Mcp\Client\OAuth\Enum\TokenEndpointAuthMethod;
 use SensitiveParameter;
 
 /**
@@ -15,11 +16,13 @@ class ClientRegistration
      *
      * @param string $clientId Registered client identifier
      * @param string|null $clientSecret Registered client secret
+     * @param \Crustum\Mcp\Client\OAuth\Enum\TokenEndpointAuthMethod|null $tokenEndpointAuthMethod Token endpoint auth method the server selected
      */
     public function __construct(
         public string $clientId,
         #[SensitiveParameter]
         public ?string $clientSecret = null,
+        public ?TokenEndpointAuthMethod $tokenEndpointAuthMethod = null,
     ) {
     }
 }

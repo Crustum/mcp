@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace Crustum\Mcp\Server;
 
 use Cake\Collection\CollectionInterface;
+use Cake\Container\ContainerInterface;
+use Crustum\Mcp\Request;
 use Crustum\Mcp\Response;
 use Crustum\Mcp\ResponseFactory;
 use Crustum\Mcp\Server\Content\StructuredContentText;
@@ -42,6 +44,7 @@ class ToolInvoker implements Errable
             function () use ($tool, $request): mixed {
                 $container = ContainerRegistry::getInstance();
                 $mcpRequest = McpRequestBuilder::build($request);
+                $this->inheritIdentity($container, $mcpRequest);
                 McpContainerBindings::bindRequest($container, $mcpRequest);
 
                 try {
@@ -58,6 +61,34 @@ class ToolInvoker implements Errable
         return is_iterable($response)
             ? $this->toJsonRpcStreamedResponse($request, $response, $this->serializable($tool))
             : $this->toJsonRpcResponse($request, $response, $this->serializable($tool));
+    }
+
+    /**
+     * Inherit the outer identity when the fresh request resolved none.
+     *
+     * Nested dispatches (tool search catalogs) rebuild the MCP request;
+     * without this the inner tool would run anonymous while the outer
+     * gate already authorized the caller.
+     *
+     * @param \Cake\Container\ContainerInterface $container Container instance
+     * @param \Crustum\Mcp\Request $mcpRequest Fresh MCP request
+     * @return void
+     */
+    protected function inheritIdentity(ContainerInterface $container, Request $mcpRequest): void
+    {
+        if ($mcpRequest->getIdentity() !== null) {
+            return;
+        }
+
+        if (!$container->has(McpContainerBindings::REQUEST)) {
+            return;
+        }
+
+        $outer = $container->get(McpContainerBindings::REQUEST);
+
+        if ($outer instanceof Request && $outer->getIdentity() !== null) {
+            $mcpRequest->setIdentity($outer->getIdentity());
+        }
     }
 
     /**
