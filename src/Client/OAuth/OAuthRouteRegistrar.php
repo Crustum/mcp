@@ -7,10 +7,12 @@ use Cake\Core\Configure;
 use Cake\Routing\RouteBuilder;
 use Cake\Routing\Router;
 use Closure;
+use Crustum\Mcp\Support\McpConfig;
 use ReflectionFunction;
 use ReflectionMethod;
 use ReflectionNamedType;
 use ReflectionParameter;
+use ReflectionType;
 use Throwable;
 
 /**
@@ -88,7 +90,7 @@ class OAuthRouteRegistrar
         $suffix = str_ends_with($name, '.client-metadata') ? 'clientMetadata' : 'callback';
 
         if (preg_match('/^mcp\.oauth\.([^.]+)\.(?:callback|client-metadata)$/', $name, $matches) === 1) {
-            $configured = Configure::read("Mcp.oauth.routes.{$matches[1]}.{$suffix}");
+            $configured = McpConfig::read("oauth.routes.{$matches[1]}.{$suffix}");
 
             if (is_string($configured) && $configured !== '') {
                 return $configured;
@@ -105,9 +107,14 @@ class OAuthRouteRegistrar
      */
     protected static function baseUrl(): string
     {
+        $baseUrl = McpConfig::read('base_url');
+
+        if (is_string($baseUrl) && $baseUrl !== '') {
+            return rtrim($baseUrl, '/');
+        }
+
         foreach (
             [
-            'Mcp.base_url',
             'App.fullBaseUrl',
             'App.url',
             ] as $key
@@ -289,7 +296,7 @@ class OAuthRouteRegistrar
     {
         $type = $parameter->getType();
 
-        if ($type === null) {
+        if (!$type instanceof ReflectionType) {
             return $parameter->getName() === 'context';
         }
 
@@ -308,7 +315,7 @@ class OAuthRouteRegistrar
      */
     public static function callbackUrl(string $name): ?string
     {
-        $configured = Configure::read("Mcp.oauth.routes.{$name}.callback");
+        $configured = McpConfig::read("oauth.routes.{$name}.callback");
 
         if (is_string($configured) && $configured !== '') {
             return $configured;

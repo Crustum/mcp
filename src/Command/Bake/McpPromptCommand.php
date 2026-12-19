@@ -1,19 +1,21 @@
 <?php
 declare(strict_types=1);
 
-namespace Crustum\Mcp\Command;
+namespace Crustum\Mcp\Command\Bake;
 
+use Crustum\Mcp\Command\Bake\Support\McpBakeCommand;
+use Crustum\Mcp\Support\McpConfig;
 use Override;
 
 /**
- * Bake command for MCP resource classes.
+ * Bake command for MCP prompt classes.
  *
  * Usage:
  * ```
- * bin/cake bake mcp_resource ExampleResource
+ * bin/cake bake mcp_prompt ExamplePrompt
  * ```
  */
-class McpResourceCommand extends McpBakeCommand
+class McpPromptCommand extends McpBakeCommand
 {
     /**
      * @inheritDoc
@@ -21,7 +23,7 @@ class McpResourceCommand extends McpBakeCommand
     #[Override]
     public static function defaultName(): string
     {
-        return 'bake mcp_resource';
+        return McpConfig::bake('prompt');
     }
 
     /**
@@ -30,7 +32,7 @@ class McpResourceCommand extends McpBakeCommand
     #[Override]
     public static function getDescription(): string
     {
-        return 'Bake an MCP resource class';
+        return 'Bake an MCP prompt class';
     }
 
     /**
@@ -38,7 +40,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     public function name(): string
     {
-        return 'mcp_resource';
+        return McpConfig::bakePrefix() . '_prompt';
     }
 
     /**
@@ -46,7 +48,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function pathFragment(): string
     {
-        return 'Mcp/Resources/';
+        return 'Mcp/Prompts/';
     }
 
     /**
@@ -54,7 +56,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function namespaceSuffix(): string
     {
-        return 'Mcp\\Resources';
+        return 'Mcp\\Prompts';
     }
 
     /**
@@ -62,7 +64,7 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function templateName(): string
     {
-        return 'resource';
+        return 'prompt';
     }
 
     /**
@@ -70,6 +72,6 @@ class McpResourceCommand extends McpBakeCommand
      */
     protected function typeLabel(): string
     {
-        return 'resource';
+        return 'prompt';
     }
 }

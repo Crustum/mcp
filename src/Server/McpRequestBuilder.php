@@ -33,6 +33,16 @@ final class McpRequestBuilder
     }
 
     /**
+     * Get the HTTP request context for the current MCP dispatch.
+     *
+     * @return \Psr\Http\Message\ServerRequestInterface|null
+     */
+    public static function httpRequest(): ?ServerRequestInterface
+    {
+        return self::$httpRequest;
+    }
+
+    /**
      * Clear the HTTP request context after dispatch.
      *
      * @return void

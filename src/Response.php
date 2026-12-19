@@ -7,18 +7,22 @@ use Cake\View\View;
 use Crustum\Mcp\Enums\Role;
 use Crustum\Mcp\Server\Content\Audio;
 use Crustum\Mcp\Server\Content\Blob;
+use Crustum\Mcp\Server\Content\EmbeddedResource;
 use Crustum\Mcp\Server\Content\Image;
 use Crustum\Mcp\Server\Content\Notification;
 use Crustum\Mcp\Server\Content\ResourceLink as ResourceLinkContent;
 use Crustum\Mcp\Server\Content\StructuredContentText;
 use Crustum\Mcp\Server\Content\Text;
 use Crustum\Mcp\Server\Contracts\Content;
+use Crustum\Mcp\Server\Contracts\HasUriTemplate;
 use Crustum\Mcp\Server\Resource;
+use Crustum\Mcp\Server\ResourceInvoker;
 use Crustum\Mcp\Support\ContainerRegistry;
 use Crustum\Mcp\Trait\ConditionableTrait;
 use Crustum\Mcp\Trait\MacroableTrait;
 use InvalidArgumentException;
 use JsonException;
+use ReflectionClass;
 use function Cake\Core\pluginSplit;
 
 /**
@@ -170,6 +174,23 @@ class Response
     }
 
     /**
+     * Create a progress notification response.
+     *
+     * @param float|int $progress Progress value
+     * @param float|int|null $total Total value
+     * @param string|null $message Progress message
+     * @return static
+     */
+    public static function progress(int|float $progress, int|float|null $total = null, ?string $message = null): static
+    {
+        return static::notification('notifications/progress', array_filter([
+            'progress' => $progress,
+            'total' => $total,
+            'message' => $message,
+        ], fn(mixed $value): bool => $value !== null));
+    }
+
+    /**
      * Create a structured content response factory.
      *
      * @param array<string, mixed> $response Structured content payload
@@ -222,6 +243,10 @@ class Response
             $uri = $container->has($uri) ? $container->get($uri) : new $uri();
         }
 
+        if ($uri instanceof HasUriTemplate) {
+            throw new InvalidArgumentException('Resource links require a concrete URI. Pass the resolved URI string for resource templates.');
+        }
+
         $link = match (true) {
             $uri instanceof ResourceLinkContent => $uri,
             $uri instanceof Resource => new ResourceLinkContent(
@@ -247,6 +272,70 @@ class Response
         };
 
         return new static($link);
+    }
+
+    /**
+     * Create an embedded resource response.
+     *
+     * @param \Crustum\Mcp\Server\Resource|class-string<\Crustum\Mcp\Server\Resource> $resource Resource class or instance
+     * @param array<string, mixed> $arguments Resource template arguments
+     * @param array<string, mixed> $annotations Resource annotations
+     * @return static
+     */
+    public static function embeddedResource(string|Resource $resource, array $arguments = [], array $annotations = []): static
+    {
+        if (is_string($resource)) {
+            $resource = is_subclass_of($resource, Resource::class)
+                ? (ContainerRegistry::getInstance()->has($resource) ? ContainerRegistry::getInstance()->get($resource) : new $resource())
+                : throw new InvalidArgumentException("Embedded resources require a Resource class or instance, [{$resource}] given. Use Response::text(...)->asResource(\$uri) to embed contents under a URI.");
+        }
+
+        if ($resource instanceof HasUriTemplate) {
+            $uri = $resource->uriTemplate()->expand($arguments);
+        } elseif ($arguments !== []) {
+            throw new InvalidArgumentException('Only resource templates accept arguments when embedded.');
+        } else {
+            $uri = $resource->uri();
+        }
+
+        $invoker = new ResourceInvoker();
+
+        $response = $invoker->read($resource, $uri);
+
+        if ($response->isError()) {
+            return static::error((string)$response->content());
+        }
+
+        return new static(new EmbeddedResource(
+            $invoker->contents($resource, $uri, $response),
+            array_merge($resource->annotations(), $annotations),
+        ));
+    }
+
+    /**
+     * Embed text or blob contents under a resource URI.
+     *
+     * @param string $uri Resource URI
+     * @param string|null $mimeType Resource MIME type
+     * @param array<string, mixed> $annotations Resource annotations
+     * @return static
+     */
+    public function asResource(string $uri, ?string $mimeType = null, array $annotations = []): static
+    {
+        $contents = match (true) {
+            $this->content instanceof Text => ['text' => (string)$this->content],
+            $this->content instanceof Blob => ['blob' => base64_encode((string)$this->content)],
+            default => throw new InvalidArgumentException((new ReflectionClass($this->content))->getShortName() . ' content may not be embedded as a resource.'),
+        };
+
+        return new static(new EmbeddedResource(
+            $this->content->mergeMeta(array_filter([
+                'uri' => $uri,
+                'mimeType' => $mimeType,
+                ...$contents,
+            ], fn(mixed $value): bool => $value !== null)),
+            $annotations,
+        ), $this->role);
     }
 
     /**

@@ -82,16 +82,38 @@ class ValidationMessages
     /**
      * Normalize CakePHP validator errors to a flat message list per field.
      *
-     * @param array<string, array<string, string>> $errors Raw validator errors
+     * Nested validator errors are flattened with dotted keys so nested rules
+     * surface the same messages as flat rules (for example `ref.name`).
+     *
+     * @param array<string, mixed> $errors Raw validator errors
+     * @param string $prefix Nested field prefix
      * @return array<string, array<int, string>>
      */
-    protected static function normalizeErrors(array $errors): array
+    protected static function normalizeErrors(array $errors, string $prefix = ''): array
     {
         $normalized = [];
 
         foreach ($errors as $field => $fieldErrors) {
-            foreach ($fieldErrors as $message) {
-                $normalized[$field][] = $message;
+            $key = $prefix === '' ? (string)$field : $prefix . '.' . $field;
+
+            if (!is_array($fieldErrors)) {
+                $normalized[$key][] = $fieldErrors;
+
+                continue;
+            }
+
+            if ($fieldErrors !== [] && array_all($fieldErrors, fn(mixed $value): bool => is_string($value))) {
+                foreach ($fieldErrors as $message) {
+                    $normalized[$key][] = $message;
+                }
+
+                continue;
+            }
+
+            foreach (static::normalizeErrors($fieldErrors, $key) as $nestedKey => $messages) {
+                foreach ($messages as $message) {
+                    $normalized[$nestedKey][] = $message;
+                }
             }
         }
 

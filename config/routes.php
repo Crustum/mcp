@@ -1,21 +1,22 @@
 <?php
 declare(strict_types=1);
 
-use Cake\Core\Configure;
 use Cake\Routing\RouteBuilder;
 use Crustum\Mcp\Server\Registrar;
+use Crustum\Mcp\Support\McpConfig;
 
 /**
  * MCP route block.
  *
- * Host applications register MCP servers in config/mcp.php under Mcp.Servers.
+ * Host applications register MCP servers in config/mcp.php under Mcp.Servers
+ * (or under the custom root when the plugin was loaded with `configKey`).
  * Optional config/routes/mcp.php remains available for programmatic registration.
  *
  * OAuth well-known + DCR routes are registered outside the MCP middleware stack.
  */
 return static function (RouteBuilder $routes): void {
-    if (Configure::read('Mcp.oauth.enabled', true)) {
-        $prefix = Configure::read('Mcp.oauth.prefix', 'oauth');
+    if (McpConfig::read('oauth.enabled', true)) {
+        $prefix = McpConfig::read('oauth.prefix', 'oauth');
         if (!is_string($prefix) || $prefix === '') {
             $prefix = 'oauth';
         }
@@ -23,7 +24,7 @@ return static function (RouteBuilder $routes): void {
         Registrar::getInstance()->oauthRoutes($routes, $prefix);
     }
 
-    $middlewareConfig = Configure::read('Mcp.Middleware', []);
+    $middlewareConfig = McpConfig::read('Middleware', []);
     $middlewareNames = [];
 
     if (is_array($middlewareConfig)) {

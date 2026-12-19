@@ -21,6 +21,7 @@ class AuthServerMetadata
      * @param bool $authorizationResponseIssParameterSupported Whether iss is returned in authorization responses
      * @param array<int, string> $tokenEndpointAuthMethodsSupported Supported token endpoint auth methods
      * @param bool $clientIdMetadataDocumentSupported Whether client ID metadata documents are supported
+     * @param array<int, string> $scopesSupported Supported OAuth scopes
      */
     public function __construct(
         public string $issuer,
@@ -31,6 +32,7 @@ class AuthServerMetadata
         public bool $authorizationResponseIssParameterSupported = false,
         public array $tokenEndpointAuthMethodsSupported = [],
         public bool $clientIdMetadataDocumentSupported = false,
+        public array $scopesSupported = [],
     ) {
     }
 
@@ -55,6 +57,7 @@ class AuthServerMetadata
             authorizationResponseIssParameterSupported: (bool)($data['authorization_response_iss_parameter_supported'] ?? false),
             tokenEndpointAuthMethodsSupported: array_values(array_map(strval(...), (array)($data['token_endpoint_auth_methods_supported'] ?? []))),
             clientIdMetadataDocumentSupported: (bool)($data['client_id_metadata_document_supported'] ?? false),
+            scopesSupported: array_values(array_map(strval(...), (array)($data['scopes_supported'] ?? []))),
         );
     }
 }

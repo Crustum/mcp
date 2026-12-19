@@ -3,12 +3,21 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Server\Testing;
 
+use BackedEnum;
 use Cake\Collection\Collection;
+use Cake\Event\EventManager;
 use Cake\Utility\Hash;
+use Closure;
+use Crustum\Mcp\Enums\ElicitationAction;
+use Crustum\Mcp\Event\McpRequestBuildingEvent;
+use Crustum\Mcp\Exception\JsonRpcException;
+use Crustum\Mcp\Server;
+use Crustum\Mcp\Server\McpRequestBuilder;
 use Crustum\Mcp\Server\Primitive;
 use Crustum\Mcp\Server\Prompt;
 use Crustum\Mcp\Server\Resource;
 use Crustum\Mcp\Server\Tool;
+use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 use PHPUnit\Framework\Assert;
 use RuntimeException;
@@ -32,11 +41,15 @@ class TestResponse
      * @param \Crustum\Mcp\Server\Primitive $primitive Primitive under test
      * @param \Crustum\Mcp\Transport\JsonRpcResponse|iterable<int, \Crustum\Mcp\Transport\JsonRpcResponse> $response Response payload
      * @param mixed|null $actingAs Authenticated principal under test
+     * @param \Crustum\Mcp\Server|null $server Server under test, for input-required retries
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest|null $request Request under test, for input-required retries
      */
     public function __construct(
         protected Primitive $primitive,
         iterable|JsonRpcResponse $response,
         protected mixed $actingAs = null,
+        protected ?Server $server = null,
+        protected ?JsonRpcRequest $request = null,
     ) {
         $responses = is_iterable($response)
             ? iterator_to_array($response)
@@ -92,6 +105,193 @@ class TestResponse
         );
 
         return $this;
+    }
+
+    /**
+     * Assert that the response requires additional input.
+     *
+     * @return static
+     */
+    public function assertInputRequired(): static
+    {
+        Assert::assertSame(
+            'input_required',
+            $this->result()['resultType'] ?? null,
+            'The response does not require additional input.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert that the response elicits with the given message.
+     *
+     * @param string $message Expected elicitation message
+     * @return static
+     */
+    public function assertElicits(string $message): static
+    {
+        Assert::assertTrue(
+            (new Collection($this->inputRequests()))->some(
+                fn(array $request): bool => ($request['method'] ?? null) === 'elicitation/create'
+                    && ($request['params']['message'] ?? null) === $message,
+            ),
+            "The response does not elicit [{$message}].",
+        );
+
+        return $this;
+    }
+
+    /**
+     * Get the JSON-RPC result payload.
+     *
+     * @return array<string, mixed>
+     */
+    protected function result(): array
+    {
+        $result = $this->response->toArray()['result'] ?? [];
+
+        return is_array($result) ? $result : [];
+    }
+
+    /**
+     * Get the input requests carried by an input-required result.
+     *
+     * @return array<array-key, array<string, mixed>>
+     */
+    protected function inputRequests(): array
+    {
+        $inputRequests = $this->result()['inputRequests'] ?? [];
+
+        return is_array($inputRequests) || is_object($inputRequests) ? (array)$inputRequests : [];
+    }
+
+    /**
+     * Answer the pending elicitation by declining it.
+     *
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function decline(int|string|null $key = null): self
+    {
+        return $this->respond(null, ElicitationAction::Decline, $key);
+    }
+
+    /**
+     * Answer the pending elicitation by cancelling it.
+     *
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function cancel(int|string|null $key = null): self
+    {
+        return $this->respond(null, ElicitationAction::Cancel, $key);
+    }
+
+    /**
+     * Answer the pending input request and continue the round-trip.
+     *
+     * @param mixed $content Response content, null for action-only answers
+     * @param \Crustum\Mcp\Enums\ElicitationAction|string $action Client action
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function respond(mixed $content, ElicitationAction|string $action = ElicitationAction::Accept, int|string|null $key = null): self
+    {
+        $inputResponse = ['action' => $action instanceof ElicitationAction ? $action->value : $action];
+
+        if ($content !== null) {
+            $inputResponse['content'] = $content;
+        }
+
+        return $this->respondWith($inputResponse, $key);
+    }
+
+    /**
+     * Answer the pending input request with a raw response payload.
+     *
+     * @param array<string, mixed> $inputResponse Input response payload
+     * @param string|int|null $key Input request key
+     * @return self
+     */
+    public function respondWith(array $inputResponse, int|string|null $key = null): self
+    {
+        if (!$this->server instanceof Server || !$this->request instanceof JsonRpcRequest) {
+            throw new RuntimeException('This response cannot be retried.');
+        }
+
+        $inputRequests = $this->inputRequests();
+        $key ??= array_key_first($inputRequests);
+
+        if ($key === null) {
+            throw new RuntimeException('The response does not contain an input request.');
+        }
+
+        if (!array_key_exists($key, $inputRequests)) {
+            throw new RuntimeException("The response does not contain an input request for [{$key}].");
+        }
+
+        $requestState = $this->result()['requestState'] ?? null;
+
+        $request = clone $this->request;
+        $inputResponses = $this->request->params['inputResponses'] ?? [];
+        $request->params['inputResponses'] = [
+            ...(is_array($inputResponses) ? $inputResponses : []),
+            $key => $inputResponse,
+        ];
+
+        if (is_string($requestState)) {
+            $request->params['requestState'] = $requestState;
+        }
+
+        return new self($this->primitive, $this->executeForRetry($this->server, $request), $this->actingAs, $this->server, $request);
+    }
+
+    /**
+     * Execute a request, reapplying the acting principal for retries.
+     *
+     * @param \Crustum\Mcp\Server $server Server instance
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
+     * @return \Crustum\Mcp\Transport\JsonRpcResponse|iterable<int, \Crustum\Mcp\Transport\JsonRpcResponse>
+     */
+    protected function executeForRetry(Server $server, JsonRpcRequest $request): mixed
+    {
+        $listener = null;
+
+        if ($this->actingAs !== null) {
+            $principal = $this->actingAs;
+            $listener = static function (McpRequestBuildingEvent $event) use ($principal): void {
+                $event->getMcpRequest()->setIdentity($principal);
+            };
+
+            EventManager::instance()->on(McpRequestBuildingEvent::NAME, $listener);
+        }
+
+        try {
+            return $this->executeServerRequest($server, $request);
+        } finally {
+            if ($listener !== null) {
+                EventManager::instance()->off(McpRequestBuildingEvent::NAME, $listener);
+            }
+
+            McpRequestBuilder::reset();
+        }
+    }
+
+    /**
+     * Execute a JSON-RPC request against a server under test.
+     *
+     * @param \Crustum\Mcp\Server $server Server instance
+     * @param \Crustum\Mcp\Transport\JsonRpcRequest $request JSON-RPC request
+     * @return \Crustum\Mcp\Transport\JsonRpcResponse|iterable<int, \Crustum\Mcp\Transport\JsonRpcResponse>
+     */
+    protected function executeServerRequest(Server $server, JsonRpcRequest $request): mixed
+    {
+        try {
+            return (fn(): iterable|JsonRpcResponse => $this->runMethodHandle($request, $this->createContext()))->call($server);
+        } catch (JsonRpcException $jsonRpcException) {
+            return $jsonRpcException->toJsonRpcResponse();
+        }
     }
 
     /**
@@ -164,6 +364,298 @@ class TestResponse
     }
 
     /**
+     * Assert the number of items in the structured content or at a key.
+     *
+     * @param int $count Expected item count
+     * @param string|null $key Dotted path within the structured content
+     * @return static
+     */
+    public function assertStructuredContentCount(int $count, ?string $key = null): static
+    {
+        $actual = $this->structuredContentPath($this->requireStructuredContent(), $key);
+
+        Assert::assertCount($count, $actual, "The expected structured content count [{$count}] does not match the actual count.");
+
+        return $this;
+    }
+
+    /**
+     * Assert the value at a structured content path.
+     *
+     * @param string $path Dotted path within the structured content
+     * @param \Closure(mixed): bool|mixed $expect Expected value or truth test
+     * @return static
+     */
+    public function assertStructuredContentPath(string $path, mixed $expect): static
+    {
+        $actual = $this->requireStructuredContent();
+
+        $value = $this->structuredContentPath($actual, $path);
+
+        if ($expect instanceof Closure) {
+            Assert::assertTrue($expect($value), "The structured content at [{$path}] does not pass the given truth test.");
+
+            return $this;
+        }
+
+        Assert::assertSame(
+            $expect instanceof BackedEnum ? $expect->value : $expect,
+            $value,
+            "The expected structured content at [{$path}] does not match the actual value.",
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert several structured content paths at once.
+     *
+     * @param array<string, mixed> $paths Paths mapped to expected values
+     * @return static
+     */
+    public function assertStructuredContentPaths(array $paths): static
+    {
+        foreach ($paths as $path => $expected) {
+            $this->assertStructuredContentPath($path, $expected);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Assert the value at a path ignoring order.
+     *
+     * @param string $path Dotted path within the structured content
+     * @param array<array-key, mixed> $expect Expected value
+     * @return static
+     */
+    public function assertStructuredContentPathCanonicalizing(string $path, array $expect): static
+    {
+        $actual = $this->structuredContentPath($this->requireStructuredContent(), $path);
+
+        Assert::assertEqualsCanonicalizing($expect, $actual, "The expected structured content at [{$path}] does not match the actual value.");
+
+        return $this;
+    }
+
+    /**
+     * Assert several structured content paths ignoring order.
+     *
+     * @param array<string, array<array-key, mixed>> $paths Paths mapped to expected values
+     * @return static
+     */
+    public function assertStructuredContentPathsCanonicalizing(array $paths): static
+    {
+        foreach ($paths as $path => $expected) {
+            $this->assertStructuredContentPathCanonicalizing($path, $expected);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content matches exactly, ignoring key order.
+     *
+     * @param array<array-key, mixed> $data Expected structured content
+     * @return static
+     */
+    public function assertExactStructuredContent(array $data): static
+    {
+        Assert::assertEquals(
+            $this->sortStructure($data, false),
+            $this->sortStructure($this->requireStructuredContent(), false),
+            'The expected structured content does not match the actual structured content.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content matches, ignoring order entirely.
+     *
+     * @param array<array-key, mixed> $data Expected structured content
+     * @return static
+     */
+    public function assertSimilarStructuredContent(array $data): static
+    {
+        Assert::assertEquals(
+            $this->sortStructure($data, true),
+            $this->sortStructure($this->requireStructuredContent(), true),
+            'The expected structured content does not match the actual structured content.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content contains the given fragment.
+     *
+     * @param array<array-key, mixed> $data Expected fragment
+     * @return static
+     */
+    public function assertStructuredContentFragment(array $data): static
+    {
+        Assert::assertTrue(
+            $this->containsFragment($this->requireStructuredContent(), $data),
+            'The expected structured content fragment was not found.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content contains every given fragment.
+     *
+     * @param array<array-key, array<array-key, mixed>> $data Expected fragments
+     * @return static
+     */
+    public function assertStructuredContentFragments(array $data): static
+    {
+        foreach ($data as $fragment) {
+            $this->assertStructuredContentFragment($fragment);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content does not contain the given fragment.
+     *
+     * @param array<array-key, mixed> $data Unexpected fragment
+     * @param bool $exact Whether the fragment must match exactly
+     * @return static
+     */
+    public function assertStructuredContentMissing(array $data, bool $exact = false): static
+    {
+        $actual = $this->requireStructuredContent();
+
+        Assert::assertFalse(
+            $exact ? $this->containsExact($actual, $data) : $this->containsFragment($actual, $data),
+            'The unexpected structured content fragment was found.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content does not contain the exact fragment.
+     *
+     * @param array<array-key, mixed> $data Unexpected fragment
+     * @return static
+     */
+    public function assertStructuredContentMissingExact(array $data): static
+    {
+        if ($this->containsExact($this->requireStructuredContent(), $data)) {
+            Assert::fail('The unexpected structured content fragment was found.');
+        }
+
+        return $this;
+    }
+
+    /**
+     * Assert no value exists at the given structured content path.
+     *
+     * @param string $path Dotted path within the structured content
+     * @return static
+     */
+    public function assertStructuredContentMissingPath(string $path): static
+    {
+        Assert::assertNull(
+            $this->structuredContentPath($this->requireStructuredContent(), $path),
+            "The structured content at [{$path}] is not missing.",
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert no values exist at the given structured content paths.
+     *
+     * @param array<int, string> $paths Dotted paths within the structured content
+     * @return static
+     */
+    public function assertStructuredContentMissingPaths(array $paths): static
+    {
+        foreach ($paths as $path) {
+            $this->assertStructuredContentMissingPath($path);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content has the given structure.
+     *
+     * @param array<array-key, mixed>|null $structure Expected structure
+     * @param array<array-key, mixed>|null $responseData Structured content to check instead of the response
+     * @return static
+     */
+    public function assertStructuredContentStructure(?array $structure = null, ?array $responseData = null): static
+    {
+        $this->assertContentStructure($responseData ?? $this->requireStructuredContent(), $structure ?? [], false);
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content has exactly the given structure.
+     *
+     * @param array<array-key, mixed>|null $structure Expected structure
+     * @param array<array-key, mixed>|null $responseData Structured content to check instead of the response
+     * @return static
+     */
+    public function assertExactStructuredContentStructure(?array $structure = null, ?array $responseData = null): static
+    {
+        $this->assertContentStructure($responseData ?? $this->requireStructuredContent(), $structure ?? [], true);
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content (or value at a key) is a list.
+     *
+     * @param string|null $key Dotted path within the structured content
+     * @return static
+     */
+    public function assertStructuredContentIsArray(?string $key = null): static
+    {
+        $data = $this->structuredContentPath($this->requireStructuredContent(), $key);
+
+        $encoded = json_encode($data, JSON_THROW_ON_ERROR);
+
+        Assert::assertTrue(
+            is_array($data)
+            && str_starts_with($encoded, '[')
+            && str_ends_with($encoded, ']'),
+            'The structured content is not an array.',
+        );
+
+        return $this;
+    }
+
+    /**
+     * Assert the structured content (or value at a key) is an object.
+     *
+     * @param string|null $key Dotted path within the structured content
+     * @return static
+     */
+    public function assertStructuredContentIsObject(?string $key = null): static
+    {
+        $data = $this->structuredContentPath($this->requireStructuredContent(), $key);
+
+        $encoded = json_encode($data, JSON_THROW_ON_ERROR);
+
+        Assert::assertTrue(
+            is_array($data)
+            && str_starts_with($encoded, '{')
+            && str_ends_with($encoded, '}'),
+            'The structured content is not an object.',
+        );
+
+        return $this;
+    }
+
+    /**
      * Assert the number of notifications in the response stream.
      *
      * @param int $count Expected notification count
@@ -194,6 +686,38 @@ class TestResponse
         }
 
         Assert::fail("The expected notification [{$method}], but it was not found.");
+    }
+
+    /**
+     * Assert that a progress notification was sent.
+     *
+     * @param float|int $progress Expected progress value
+     * @param float|int|null $total Expected total value
+     * @param string|null $message Expected progress message
+     * @return static
+     */
+    public function assertSentProgress(int|float $progress, int|float|null $total = null, ?string $message = null): static
+    {
+        $expected = array_filter(
+            ['progress' => $progress, 'total' => $total, 'message' => $message],
+            fn(mixed $value): bool => $value !== null,
+        );
+
+        foreach ($this->notifications as $notification) {
+            $content = $notification->toArray();
+
+            if ($content['method'] !== 'notifications/progress') {
+                continue;
+            }
+
+            if (array_diff_key($content['params'], ['progressToken' => true]) !== $expected) {
+                continue;
+            }
+
+            return $this;
+        }
+
+        Assert::fail("The expected progress [{$progress}] was not sent.");
     }
 
     /**
@@ -255,6 +779,31 @@ class TestResponse
     public function assertOk(): static
     {
         return $this->assertHasNoErrors();
+    }
+
+    /**
+     * Assert that the response carries a JSON-RPC error code and optional data.
+     *
+     * @param int $code Expected error code
+     * @param array<string, mixed>|null $data Expected error data
+     * @return static
+     */
+    public function assertErrorCode(int $code, ?array $data = null): static
+    {
+        $error = $this->response->toArray()['error'] ?? null;
+
+        Assert::assertIsArray($error, 'The response is not a JSON-RPC error.');
+        Assert::assertSame($code, $error['code'] ?? null, 'The response does not carry the expected error code.');
+
+        if ($data !== null) {
+            Assert::assertSame(
+                $data,
+                json_decode((string)json_encode($error['data'] ?? null), true),
+                'The response does not carry the expected error data.',
+            );
+        }
+
+        return $this;
     }
 
     /**
@@ -419,10 +968,10 @@ class TestResponse
     {
         return (match (true) {
             $this->primitive instanceof Tool => (new Collection($this->response->toArray()['result']['content'] ?? []))
-                ->map(fn(array $message): string => $message['text'] ?? $message['data'] ?? ''),
+                ->map(fn(array $message): string => $message['text'] ?? $message['data'] ?? $message['resource']['text'] ?? $message['resource']['blob'] ?? ''),
             $this->primitive instanceof Prompt => (new Collection($this->response->toArray()['result']['messages'] ?? []))
                 ->map(fn(array $message): array => $message['content'])
-                ->map(fn(array $content): string => $content['text'] ?? $content['data'] ?? ''),
+                ->map(fn(array $content): string => $content['text'] ?? $content['data'] ?? $content['resource']['text'] ?? $content['resource']['blob'] ?? ''),
             $this->primitive instanceof Resource => (new Collection($this->response->toArray()['result']['contents'] ?? []))
                 ->map(fn(array $item): string => $item['text'] ?? $item['blob'] ?? ''),
             default => throw new RuntimeException('This primitive type is not supported.'),
@@ -462,6 +1011,71 @@ class TestResponse
     }
 
     /**
+     * Require structured content to be present in the response.
+     *
+     * @return array<string, mixed>
+     */
+    protected function requireStructuredContent(): array
+    {
+        $actual = $this->structuredContent();
+
+        Assert::assertNotNull($actual, 'The response does not contain any structured content.');
+
+        return $actual;
+    }
+
+    /**
+     * Read a value from structured content using dotted path notation.
+     *
+     * A `*` segment fans out over every item, returning all matches.
+     *
+     * @param array<string, mixed> $data Structured content
+     * @param string|null $key Dotted path, or null for the whole content
+     * @return mixed
+     */
+    protected function structuredContentPath(array $data, ?string $key): mixed
+    {
+        if ($key === null || $key === '') {
+            return $data;
+        }
+
+        $segments = explode('.', $key);
+        $values = [$data];
+
+        foreach ($segments as $segment) {
+            $next = [];
+
+            foreach ($values as $value) {
+                if (!is_array($value)) {
+                    continue;
+                }
+
+                if ($segment === '*') {
+                    foreach ($value as $item) {
+                        $next[] = $item;
+                    }
+
+                    continue;
+                }
+
+                if (array_key_exists($segment, $value)) {
+                    $next[] = $value[$segment];
+                } elseif (is_numeric($segment) && array_key_exists((int)$segment, $value)) {
+                    $next[] = $value[(int)$segment];
+                }
+            }
+
+            $values = $next;
+        }
+
+        if (in_array('*', $segments, true)) {
+            return $values;
+        }
+
+        return $values[0] ?? null;
+    }
+
+    /**
      * Resolve structured content from the response after JSON serialization.
      *
      * @return array<string, mixed>|null
@@ -493,5 +1107,164 @@ class TestResponse
             associative: true,
             flags: JSON_THROW_ON_ERROR,
         );
+    }
+
+    /**
+     * Sort structured content for order-insensitive comparison.
+     *
+     * @param mixed $value Value to sort
+     * @param bool $sortLists Whether list order is insignificant
+     * @return mixed
+     */
+    protected function sortStructure(mixed $value, bool $sortLists): mixed
+    {
+        if (!is_array($value)) {
+            return $value;
+        }
+
+        foreach ($value as $key => $item) {
+            $value[$key] = $this->sortStructure($item, $sortLists);
+        }
+
+        if (array_is_list($value)) {
+            if ($sortLists) {
+                usort($value, static fn(mixed $left, mixed $right): int => json_encode($left) <=> json_encode($right));
+            }
+
+            return $value;
+        }
+
+        ksort($value);
+
+        return $value;
+    }
+
+    /**
+     * Determine whether structured content contains a fragment.
+     *
+     * @param mixed $actual Structured content to search
+     * @param array<array-key, mixed> $fragment Fragment to find
+     * @return bool
+     */
+    protected function containsFragment(mixed $actual, array $fragment): bool
+    {
+        if (is_array($actual) && $this->isSubset($fragment, $actual)) {
+            return true;
+        }
+
+        if (is_array($actual)) {
+            foreach ($actual as $item) {
+                if ($this->containsFragment($item, $fragment)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Determine whether an array contains every fragment entry.
+     *
+     * @param array<array-key, mixed> $fragment Fragment to find
+     * @param array<array-key, mixed> $actual Array to search
+     * @return bool
+     */
+    protected function isSubset(array $fragment, array $actual): bool
+    {
+        foreach ($fragment as $key => $value) {
+            if (!array_key_exists($key, $actual)) {
+                return false;
+            }
+
+            if (is_array($value) && is_array($actual[$key])) {
+                if (!$this->isSubset($value, $actual[$key])) {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if ($actual[$key] !== $value) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Determine whether structured content contains an exact match.
+     *
+     * @param mixed $actual Structured content to search
+     * @param mixed $expected Value to find
+     * @return bool
+     */
+    protected function containsExact(mixed $actual, mixed $expected): bool
+    {
+        if ($actual == $expected) {
+            return true;
+        }
+
+        if (is_array($actual)) {
+            foreach ($actual as $item) {
+                if ($this->containsExact($item, $expected)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Assert structured content matches an expected structure.
+     *
+     * List specs name required keys; a `*` key applies its spec to every item.
+     *
+     * @param mixed $actual Structured content to check
+     * @param array<array-key, mixed> $structure Expected structure
+     * @param bool $exact Whether extra keys fail the assertion
+     * @return void
+     */
+    protected function assertContentStructure(mixed $actual, array $structure, bool $exact): void
+    {
+        Assert::assertIsArray($actual, 'The structured content structure does not match.');
+
+        if (array_is_list($structure)) {
+            foreach ($structure as $requiredKey) {
+                Assert::assertArrayHasKey($requiredKey, $actual, 'The structured content structure does not match.');
+            }
+
+            if ($exact) {
+                $actualKeys = array_keys($actual);
+                $expectedKeys = $structure;
+                sort($actualKeys);
+                sort($expectedKeys);
+
+                Assert::assertSame($expectedKeys, $actualKeys, 'The structured content structure does not match exactly.');
+            }
+
+            return;
+        }
+
+        foreach ($structure as $key => $nested) {
+            if ($key === '*') {
+                foreach ($actual as $item) {
+                    $this->assertContentStructure($item, $nested, $exact);
+                }
+
+                continue;
+            }
+
+            Assert::assertArrayHasKey($key, $actual, 'The structured content structure does not match.');
+            $this->assertContentStructure($actual[$key], $nested, $exact);
+        }
+
+        if ($exact && !array_key_exists('*', $structure)) {
+            $extra = array_diff(array_keys($actual), array_keys($structure));
+
+            Assert::assertSame([], array_values($extra), 'The structured content structure does not match exactly.');
+        }
     }
 }

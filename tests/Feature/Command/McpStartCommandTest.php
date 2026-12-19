@@ -384,6 +384,65 @@ it('returns OAuth WWW-Authenticate header for nested MCP paths', function (): vo
     expect($wwwAuth)->toContain('.well-known/oauth-protected-resource/mcp/nested/test-oauth-401');
 });
 
+it('challenges with the resource metadata url of the resolver', function (): void {
+    Registrar::getInstance()->oauthRoutes(mcpRegistrarRouteBuilder());
+
+    AddWwwAuthenticateHeader::resolveResourceMetadataUrlUsing(
+        fn(ServerRequestInterface $request): string => 'https://acme.example.com/.well-known/oauth-protected-resource' . $request->getUri()->getPath(),
+    );
+
+    $middleware = new AddWwwAuthenticateHeader();
+    $response = $middleware->process(mcpStartChallengeRequest('/mcp/tenant'), mcpStartChallengeHandler(401));
+
+    expect($response->getStatusCode())->toBe(401);
+    expect($response->getHeaderLine('WWW-Authenticate'))->toBe(
+        'Bearer realm="mcp", resource_metadata="https://acme.example.com/.well-known/oauth-protected-resource/mcp/tenant"',
+    );
+});
+
+it('challenges with the resource metadata url of the named route when the resolver returns null', function (): void {
+    Registrar::getInstance()->oauthRoutes(mcpRegistrarRouteBuilder());
+
+    AddWwwAuthenticateHeader::resolveResourceMetadataUrlUsing(fn(): ?string => null);
+
+    $middleware = new AddWwwAuthenticateHeader();
+    $response = $middleware->process(mcpStartChallengeRequest('/mcp/test'), mcpStartChallengeHandler(401));
+
+    expect($response->getStatusCode())->toBe(401);
+
+    $wwwAuth = $response->getHeaderLine('WWW-Authenticate');
+
+    expect($wwwAuth)->toContain('Bearer realm="mcp"');
+    expect($wwwAuth)->toContain('.well-known/oauth-protected-resource/mcp/test');
+});
+
+it('challenges with the host of the incoming request', function (): void {
+    Registrar::getInstance()->oauthRoutes(mcpRegistrarRouteBuilder());
+
+    $request = new ServerRequest([
+        'url' => '/mcp/test',
+        'environment' => ['REQUEST_METHOD' => 'POST', 'HTTP_HOST' => 'acme.example.com'],
+    ]);
+
+    $middleware = new AddWwwAuthenticateHeader();
+    $response = $middleware->process($request, mcpStartChallengeHandler(401));
+
+    expect($response->getStatusCode())->toBe(401);
+    expect($response->getHeaderLine('WWW-Authenticate'))->toBe(
+        'Bearer realm="mcp", resource_metadata="http://acme.example.com/.well-known/oauth-protected-resource/mcp/test"',
+    );
+});
+
+it('does not resolve the resource metadata url on routes that are not mcp servers', function (): void {
+    AddWwwAuthenticateHeader::resolveResourceMetadataUrlUsing(fn(): string => throw new RuntimeException('The resolver should not be called.'));
+
+    $middleware = new AddWwwAuthenticateHeader();
+    $response = $middleware->process(mcpStartChallengeRequest('/api/users'), mcpStartChallengeHandler(401));
+
+    expect($response->getStatusCode())->toBe(401);
+    expect($response->hasHeader('WWW-Authenticate'))->toBeFalse();
+});
+
 it('returns Sanctum WWW-Authenticate header when OAuth routes are not enabled and response is 401', function (): void {
     $middleware = new AddWwwAuthenticateHeader();
     $response = $middleware->process(mcpStartChallengeRequest('/mcp/test'), mcpStartChallengeHandler(401));

@@ -2,4 +2,4 @@
 
 use Cake\Utility\Security;
 
-Security::setSalt('mcp-test-salt');
+Security::setSalt('mcp-test-salt-mcp-test-salt-1234');

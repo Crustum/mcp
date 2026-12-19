@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace Crustum\Mcp\Server\Testing;
 
 use Cake\Event\EventManager;
+use Crustum\Mcp\Enums\MetaKey;
+use Crustum\Mcp\Enums\ProtocolVersion;
 use Crustum\Mcp\Event\McpRequestBuildingEvent;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Server;
@@ -27,6 +29,13 @@ use Stringable;
 class PendingTestResponse
 {
     /**
+     * Client capabilities advertised to handlers in test requests.
+     *
+     * @var array<string, mixed>
+     */
+    protected array $clientCapabilities = [];
+
+    /**
      * @param class-string<\Crustum\Mcp\Server> $serverClass Server class name
      */
     public function __construct(
@@ -45,6 +54,20 @@ class PendingTestResponse
     {
         $clone = clone $this;
         $clone->actingAs = $principal;
+
+        return $clone;
+    }
+
+    /**
+     * Advertise client capabilities for the next test request.
+     *
+     * @param array<string, mixed> $capabilities Client capabilities
+     * @return static
+     */
+    public function withClientCapabilities(array $capabilities): static
+    {
+        $clone = clone $this;
+        $clone->clientCapabilities = $capabilities;
 
         return $clone;
     }
@@ -115,12 +138,13 @@ class PendingTestResponse
                 'context' => [
                     'arguments' => $currentArgs,
                 ],
+                '_meta' => $this->meta(),
             ],
         );
 
         $response = $this->executeRequest($server, $request);
 
-        return new TestResponse($primitive, $response, $this->actingAs);
+        return new TestResponse($primitive, $response, $this->actingAs, $server, $request);
     }
 
     /**
@@ -290,6 +314,19 @@ class PendingTestResponse
     }
 
     /**
+     * Build the request meta advertised to handlers in test requests.
+     *
+     * @return array<string, mixed>
+     */
+    protected function meta(): array
+    {
+        return [
+            MetaKey::PROTOCOL_VERSION->value => ProtocolVersion::LATEST->value,
+            MetaKey::CLIENT_CAPABILITIES->value => $this->clientCapabilities,
+        ];
+    }
+
+    /**
      * Execute a JSON-RPC request against the server under test.
      *
      * @param \Crustum\Mcp\Server $server Server instance
@@ -371,10 +408,14 @@ class PendingTestResponse
             $params['uri'] = $this->expandUriTemplate($primitive->uriTemplate(), $arguments);
         }
 
-        $request = new JsonRpcRequest(uniqid(), $method, $params);
+        $id = uniqid();
+
+        $params['_meta'] = [...$this->meta(), ...$params['_meta'] ?? [], 'progressToken' => $id];
+
+        $request = new JsonRpcRequest($id, $method, $params);
         $response = $this->executeRequest($server, $request);
 
-        return new TestResponse($primitive, $response, $this->actingAs);
+        return new TestResponse($primitive, $response, $this->actingAs, $server, $request);
     }
 
     /**

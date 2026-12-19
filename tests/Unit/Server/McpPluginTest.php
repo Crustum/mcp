@@ -10,6 +10,7 @@ use Crustum\Mcp\McpPlugin;
 use Crustum\Mcp\Server\ContainerInvoker;
 use Crustum\Mcp\Server\Middleware\AddAuthorizationFramingHeaders;
 use Crustum\Mcp\Server\Registrar;
+use Crustum\Mcp\Server\Audit\AuditWriter;
 use Crustum\Mcp\Support\ContainerRegistry;
 use Crustum\Mcp\Support\McpContainerBindings;
 use Crustum\Mcp\Support\McpSdk;
@@ -24,11 +25,19 @@ beforeEach(function (): void {
     if (in_array(OAuthDebugLog::SCOPE, Log::configured(), true)) {
         Log::drop(OAuthDebugLog::SCOPE);
     }
+
+    if (in_array(AuditWriter::SCOPE, Log::configured(), true)) {
+        Log::drop(AuditWriter::SCOPE);
+    }
 });
 
 afterEach(function (): void {
     if (in_array(OAuthDebugLog::SCOPE, Log::configured(), true)) {
         Log::drop(OAuthDebugLog::SCOPE);
+    }
+
+    if (in_array(AuditWriter::SCOPE, Log::configured(), true)) {
+        Log::drop(AuditWriter::SCOPE);
     }
 });
 
@@ -68,6 +77,18 @@ it('registers an mcp FileLog when the host has not configured one', function ():
 
     expect(Log::configured())->toContain(OAuthDebugLog::SCOPE);
     expect(Log::engine(OAuthDebugLog::SCOPE))->toBeInstanceOf(FileLog::class);
+});
+
+it('registers an mcp_audit FileLog when the host has not configured one', function (): void {
+    expect(Log::configured())->not->toContain(AuditWriter::SCOPE);
+
+    $plugin = new McpPlugin([
+        'path' => dirname(__DIR__, 2) . DIRECTORY_SEPARATOR,
+    ]);
+    $plugin->bootstrap(new Application(CONFIG));
+
+    expect(Log::configured())->toContain(AuditWriter::SCOPE);
+    expect(Log::engine(AuditWriter::SCOPE))->toBeInstanceOf(FileLog::class);
 });
 
 it('leaves an existing mcp logger configuration untouched', function (): void {

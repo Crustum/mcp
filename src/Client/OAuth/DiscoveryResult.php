@@ -13,10 +13,12 @@ class DiscoveryResult
      *
      * @param \Crustum\Mcp\Client\OAuth\AuthServerMetadata $server Authorization server metadata
      * @param array<int, string> $scopesSupported Supported OAuth scopes
+     * @param string|null $resource Advertised protected resource identifier
      */
     public function __construct(
         public AuthServerMetadata $server,
         public array $scopesSupported = [],
+        public ?string $resource = null,
     ) {
     }
 }

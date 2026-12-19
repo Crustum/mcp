@@ -61,11 +61,20 @@ class Str
      *
      * @param array<int, string>|string $patterns Wildcard patterns (`*` matches anything)
      * @param string $value Value to match
+     * @param bool $ignoreCase Whether to match case-insensitively
      * @return bool
      */
-    public static function is(array|string $patterns, string $value): bool
+    public static function is(array|string $patterns, string $value, bool $ignoreCase = false): bool
     {
+        if ($ignoreCase) {
+            $value = mb_strtolower($value);
+        }
+
         foreach ((array)$patterns as $pattern) {
+            if ($ignoreCase) {
+                $pattern = mb_strtolower($pattern);
+            }
+
             if ($pattern === $value) {
                 return true;
             }
@@ -80,5 +89,19 @@ class Str
         }
 
         return false;
+    }
+
+    /**
+     * Remove a single trailing suffix from a value.
+     *
+     * @param string $value Input string
+     * @param string $suffix Suffix to remove once when present
+     * @return string
+     */
+    public static function chopEnd(string $value, string $suffix): string
+    {
+        return $suffix !== '' && str_ends_with($value, $suffix)
+            ? substr($value, 0, -strlen($suffix))
+            : $value;
     }
 }

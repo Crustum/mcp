@@ -22,6 +22,10 @@ function resetMcpRegistrarState(): void
     Configure::delete('Mcp.authorization_server');
     Configure::delete('Mcp.oauth.authorization_endpoint');
     Configure::delete('Mcp.oauth.token_endpoint');
+    Configure::delete('Mcp.oauth.backend');
+    Configure::delete('Mcp.oauth.scopes');
+    Configure::delete('Mcp.oauth.required_scopes');
+    Configure::delete('Mcp.oauth.resource');
     Configure::write('App.fullBaseUrl', 'http://localhost');
     Configure::write('debug', false);
 

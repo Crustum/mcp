@@ -4,8 +4,14 @@ declare(strict_types=1);
 namespace Crustum\Mcp\Server;
 
 use Cake\Collection\Collection;
+use Cake\Log\Log;
 use Crustum\Mcp\Schema\Implementation;
+use Crustum\Mcp\Server\Audit\AuditSettings;
+use Crustum\Mcp\Server\Authorization\AllowAllToolAuthorizer;
+use Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface;
 use Crustum\Mcp\Server\Contracts\HasUriTemplate;
+use Crustum\Mcp\Server\Skills\DirectorySkill;
+use Crustum\Mcp\Server\Skills\SkillResource;
 use Crustum\Mcp\Server\Tools\ToolSearch;
 use Crustum\Mcp\Support\ContainerRegistry;
 use InvalidArgumentException;
@@ -16,6 +22,13 @@ use InvalidArgumentException;
 class ServerContext
 {
     /**
+     * Resolved skills cache.
+     *
+     * @var \Cake\Collection\Collection<int, \Crustum\Mcp\Server\Skill>|null
+     */
+    private ?Collection $resolvedSkills = null;
+
+    /**
      * @param array<int, string> $supportedProtocolVersions Supported MCP protocol versions
      * @param array<string, mixed> $serverCapabilities Registered server capabilities
      * @param \Crustum\Mcp\Schema\Implementation $implementation Server implementation metadata
@@ -25,6 +38,11 @@ class ServerContext
      * @param array<int|string, \Crustum\Mcp\Server\Tool|string|array<int, \Crustum\Mcp\Server\Tool|string>> $tools Registered tools
      * @param array<int, \Crustum\Mcp\Server\Resource|string> $resources Registered resources
      * @param array<int, \Crustum\Mcp\Server\Prompt|string> $prompts Registered prompts
+     * @param \Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface $authorizer Per-tool authorizer
+     * @param bool $trusted Whether dispatches skip the tool gate
+     * @param \Crustum\Mcp\Server\Audit\AuditSettings|null $audit Effective audit settings (null disables)
+     * @param array<string, string>|null $headers Incoming HTTP headers mapped by name (null off HTTP)
+     * @param array<int, \Crustum\Mcp\Server\Skill|class-string<\Crustum\Mcp\Server\Skill>|string> $skills Registered skills
      */
     public function __construct(
         public array $supportedProtocolVersions,
@@ -36,6 +54,11 @@ class ServerContext
         protected array $tools,
         protected array $resources,
         protected array $prompts,
+        public ToolAuthorizerInterface $authorizer = new AllowAllToolAuthorizer(),
+        public bool $trusted = false,
+        public ?AuditSettings $audit = null,
+        public ?array $headers = null,
+        protected array $skills = [],
     ) {
     }
 
@@ -63,7 +86,9 @@ class ServerContext
                 throw new InvalidArgumentException('The ToolSearch::class entry must contain an array of tools.');
             }
 
-            $configuredTools[] = new ToolSearch($tool);
+            $catalog = new ToolSearch($tool);
+            $catalog->setAuthorization($this->authorizer, $this->trusted);
+            $configuredTools[] = $catalog;
         }
 
         $hasToolSearch = false;
@@ -149,6 +174,35 @@ class ServerContext
     }
 
     /**
+     * Get registered skills eligible for listing.
+     *
+     * @return \Cake\Collection\Collection<int, \Crustum\Mcp\Server\Skill>
+     */
+    public function skills(): Collection
+    {
+        return $this->resolvedSkills ??= $this->resolveSkills();
+    }
+
+    /**
+     * Find the skill resource for a URI across all registered skills.
+     *
+     * @param string $uri Resource URI
+     * @return \Crustum\Mcp\Server\Skills\SkillResource|null
+     */
+    public function skillResource(string $uri): ?SkillResource
+    {
+        foreach ($this->skills() as $skill) {
+            $resource = $skill->resourceFor($uri);
+
+            if ($resource instanceof SkillResource) {
+                return $resource;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Resolve the effective page size for a list request.
      *
      * @param int|null $requestedPerPage Requested page size
@@ -184,9 +238,10 @@ class ServerContext
                     return $tool;
                 }
 
-                $container = ContainerRegistry::getInstance();
+                /** @var \Crustum\Mcp\Server\Tool $resolved */
+                $resolved = ContainerRegistry::make($tool);
 
-                return $container->has($tool) ? $container->get($tool) : new $tool();
+                return $resolved;
             })
             ->filter(fn(Tool $tool): bool => $tool->eligibleForRegistration());
     }
@@ -200,7 +255,16 @@ class ServerContext
     private function resolveResources(Collection $resources): Collection
     {
         return $resources
-            ->map(fn(Resource|string $resource): Resource => is_string($resource) ? new $resource() : $resource)
+            ->map(function (Resource|string $resource): Resource {
+                if (!is_string($resource)) {
+                    return $resource;
+                }
+
+                /** @var \Crustum\Mcp\Server\Resource $resolved */
+                $resolved = ContainerRegistry::make($resource);
+
+                return $resolved;
+            })
             ->filter(fn(Resource $resource): bool => $resource->eligibleForRegistration());
     }
 
@@ -214,11 +278,14 @@ class ServerContext
     {
         return $resources
             ->map(function (Resource|string $resource): Resource {
-                if (is_string($resource)) {
-                    return new $resource();
+                if (!is_string($resource)) {
+                    return $resource;
                 }
 
-                return $resource;
+                /** @var \Crustum\Mcp\Server\Resource $resolved */
+                $resolved = ContainerRegistry::make($resource);
+
+                return $resolved;
             })
             ->filter(fn(Resource $resource): bool => $resource instanceof HasUriTemplate && $resource->eligibleForRegistration());
     }
@@ -232,7 +299,16 @@ class ServerContext
     private function resolvePrompts(Collection $prompts): Collection
     {
         return $prompts
-            ->map(fn(Prompt|string $prompt): Prompt => is_string($prompt) ? new $prompt() : $prompt)
+            ->map(function (Prompt|string $prompt): Prompt {
+                if (!is_string($prompt)) {
+                    return $prompt;
+                }
+
+                /** @var \Crustum\Mcp\Server\Prompt $resolved */
+                $resolved = ContainerRegistry::make($prompt);
+
+                return $resolved;
+            })
             ->filter(fn(Prompt $prompt): bool => $prompt->eligibleForRegistration());
     }
 
@@ -246,5 +322,52 @@ class ServerContext
     {
         return $resource instanceof HasUriTemplate
             || (is_string($resource) && is_subclass_of($resource, HasUriTemplate::class));
+    }
+
+    /**
+     * Resolve skill entries to instances and filter registration eligibility.
+     *
+     * Invalid skills are reported and skipped so they never affect other resources.
+     *
+     * @return \Cake\Collection\Collection<int, \Crustum\Mcp\Server\Skill>
+     */
+    private function resolveSkills(): Collection
+    {
+        /** @var \Cake\Collection\Collection<int, \Crustum\Mcp\Server\Skill> $skills */
+        $skills = (new Collection($this->skills))
+            ->map(function (Skill|string $skill): Skill {
+                if ($skill instanceof Skill) {
+                    return clone $skill;
+                }
+
+                if (is_subclass_of($skill, Skill::class)) {
+                    /** @var \Crustum\Mcp\Server\Skill $resolved */
+                    $resolved = ContainerRegistry::make($skill);
+
+                    return $resolved;
+                }
+
+                return new DirectorySkill($skill);
+            })
+            ->filter(fn(Skill $skill): bool => $skill->eligibleForRegistration());
+
+        $resolved = [];
+
+        foreach ($skills as $skill) {
+            try {
+                $skill->files();
+                $uri = $skill->uri();
+
+                if (array_key_exists($uri, $resolved)) {
+                    throw new InvalidArgumentException("The skill URI [{$uri}] is already registered.");
+                }
+
+                $resolved[$uri] = $skill;
+            } catch (InvalidArgumentException $invalidArgumentException) {
+                Log::error($invalidArgumentException->getMessage(), ['exception' => $invalidArgumentException]);
+            }
+        }
+
+        return (new Collection($resolved))->values();
     }
 }

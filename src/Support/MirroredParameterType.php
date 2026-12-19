@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Support;
 
+use Crustum\Mcp\Transport\HeaderValue;
+
 /**
  * Types that can be mirrored into a request header.
  */
@@ -40,6 +42,25 @@ enum MirroredParameterType: string
             self::String => is_string($value) ? $value : null,
             self::Boolean => is_bool($value) ? ($value ? 'true' : 'false') : null,
             self::Integer => $this->stringifyInteger($value),
+        };
+    }
+
+    /**
+     * Determine whether a header value matches a body value.
+     *
+     * @param string $header Header value
+     * @param mixed $value Body value
+     * @return bool
+     */
+    public function matches(string $header, mixed $value): bool
+    {
+        $expected = $this->stringify($value);
+        $header = HeaderValue::fromHeader($header)->value;
+
+        return match (true) {
+            $expected === null => false,
+            $this === self::Integer => is_numeric($header) && (float)$header === (float)$expected,
+            default => $header === $expected,
         };
     }
 

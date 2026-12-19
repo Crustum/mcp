@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Crustum\Mcp\Request;
 use Crustum\Mcp\Server;
 use Crustum\Mcp\Server\Prompt;
+use Crustum\Mcp\Test\Fixtures\GreetUserPrompt;
 use PHPUnit\Framework\ExpectationFailedException;
 use PHPUnit\Framework\AssertionFailedError;
 
@@ -12,6 +13,7 @@ class ShopP extends Server
 {
     protected array $prompts = [
         BuyPrompt::class,
+        GreetUserPrompt::class,
     ];
 }
 
@@ -63,4 +65,10 @@ it('may assert specific validation errors', function (): void {
     $response->assertHasErrors([
         'The quantity field is required.',
     ]);
+});
+
+it('rejects a prompt called without its required arguments', function (): void {
+    ShopP::prompt(GreetUserPrompt::class)
+        ->assertHasErrors(['Missing required arguments [name] for prompt [greet-user-prompt].'])
+        ->assertErrorCode(-32602);
 });
