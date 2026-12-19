@@ -26,7 +26,7 @@
         "cakephp/authorization": "^3.5",
         "cakephp/cakephp-codesniffer": "^5.0",
         "crustum/plugin-manifest": "^1.2",
-        "crustum/tessera": "^1.0",
+        "crustum/tessera": "^1.2",
         "jasonmccreary/double": "1.0",
         "pestphp/pest": "^3.0",
         "pestphp/pest-plugin-type-coverage": "^3.0",
