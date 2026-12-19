@@ -4,9 +4,11 @@ declare(strict_types=1);
 namespace Crustum\Mcp\Server\Methods;
 
 use Cake\Validation\Validator;
+use Crustum\Mcp\Server\Authorization\ToolGate;
 use Crustum\Mcp\Server\Contracts\Method;
 use Crustum\Mcp\Server\Pagination\CursorPaginator;
 use Crustum\Mcp\Server\ServerContext;
+use Crustum\Mcp\Server\Tool;
 use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 
@@ -36,8 +38,12 @@ class ListTools implements Method
 
         $request->validate($validator);
 
+        $gate = ToolGate::forContext($context);
+
         $paginator = new CursorPaginator(
-            items: $context->tools(),
+            items: $context->tools()->filter(
+                fn(Tool $tool): bool => $gate->allows($tool->name()),
+            ),
             perPage: $context->perPage($request->get('per_page')),
             cursor: $request->cursor(),
         );

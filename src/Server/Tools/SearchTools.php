@@ -73,6 +73,7 @@ class SearchTools extends Tool
         $result = $this->catalog->search(
             (string)$request->get('query', ''),
             (int)$request->get('limit', 10),
+            $request->getIdentity(),
         );
 
         return $this->catalog->response($result, !$result['ok']);

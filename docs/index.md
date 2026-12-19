@@ -40,13 +40,18 @@
     - [App Tool Visibility](#app-tool-visibility)
     - [App Configuration](#app-configuration)
     - [Building Apps With Ignis](#building-apps-with-ignis)
+- [Skills](#skills)
 - [Metadata](#metadata)
 - [Icons](#icons)
+- [Client Capabilities](#client-capabilities)
 - [Authentication](#authentication)
     - [OAuth 2.1](#oauth)
+    - [Custom OAuth Backend](#custom-oauth-backend)
     - [Token Authentication](#token-authentication)
     - [Production Hardening](#production-hardening)
 - [Authorization](#authorization)
+    - [Per-Tool Authorization](#per-tool-authorization)
+    - [Audit Log](#audit-log)
 - [MCP Client](#client)
     - [Connecting to Servers](#client-connecting)
     - [Named Clients](#named-clients)
@@ -63,7 +68,7 @@
 
 The CakePHP MCP plugin (`crustum/mcp`) provides a simple and elegant way for AI clients to interact with your CakePHP application through the [Model Context Protocol](https://modelcontextprotocol.io/docs/getting-started/intro). It offers an expressive interface for defining servers, tools, resources, and prompts that enable AI-powered interactions with your application.
 
-MCP servers expose capabilities that language models and agent hosts can discover and invoke. A server might offer tools that query your database, resources that return documentation or configuration, and prompts that encode reusable conversation templates. The plugin handles the protocol wiring — JSON-RPC transport, session headers, schema advertisement, and response formatting — so you can focus on the behavior of each primitive.
+MCP servers expose capabilities that language models and agent hosts can discover and invoke. A server might offer tools that query your database, resources that return documentation or configuration, and prompts that encode reusable conversation templates. The plugin handles the protocol wiring (JSON-RPC transport, session headers, schema advertisement, and response formatting), so you can focus on the behavior of each primitive.
 
 You may expose servers over HTTP for remote agents, or as local STDIO processes for IDE integrations and desktop clients. The same server class can be registered for both transports when that fits your deployment model.
 
@@ -175,6 +180,35 @@ return [
 
 > [!TIP]
 > Register web servers in `Mcp.Servers` and local STDIO servers in `Mcp.local`. The registrar reads these entries during bootstrap so you do not need to wire every server by hand in a routes file. Set `require_web_auth_middleware` to `true` in production so web servers without a `middleware` list fail at registration.
+
+<a name="running-alongside-another-mcp-stack"></a>
+#### Running Alongside Another MCP Stack
+
+If your application already runs another MCP stack — for example Ignis next to `cakedc/cakephp-mcp` — you can load this plugin under an isolated configuration root so its settings do not collide with the other stack's `Mcp` key. Keep the shipped defaults here untouched: do not publish this plugin's configuration over the existing `config/mcp.php`. Instead, load the plugin with a custom root and without its web routes:
+
+```php
+// In src/Application.php bootstrap(), or the plugin options in config/plugins.php
+$this->addPlugin('Crustum/Mcp', [
+    'routes' => false,
+    'configKey' => 'Crustum/Mcp',
+]);
+```
+
+Then copy the plugin's `config/mcp.php` to `config/mcp_crustum.php` in your application, return the same shape under a `Crustum/Mcp` branch instead of `Mcp`, and load it during bootstrap:
+
+```php
+Configure::load('mcp_crustum', 'default');
+```
+
+```php
+return [
+    'Crustum/Mcp' => [
+        // Same shape as the shipped config/mcp.php, under your own root.
+    ],
+];
+```
+
+Every plugin read goes through the active root, so servers, middleware, OAuth and client settings then live under `Crustum/Mcp.*` in `Configure` and can diverge from the other stack freely. Console commands can be renamed with the `commandPrefix` / `bakePrefix` plugin options or the `command_prefix` / `bake_prefix` keys under your root; the defaults (`mcp` / `mcp`) give `mcp start` and `bake mcp_tool`. Note that isolation applies against other vendors' stacks: a single process still carries one instance of this plugin and one active configuration root.
 
 <a name="creating-servers"></a>
 ## Creating Servers
@@ -515,7 +549,7 @@ The maximum number of tools that may be executed in one `execute_tools` call and
 <a name="tool-name-title-description"></a>
 #### Tool Name, Title, and Description
 
-By default, the tool's name and title are derived from the class name. For example, `CurrentWeatherTool` will have a name of `current-weather` and a title of `Current Weather Tool`. You may customize these values using the `Name` and `Title` attributes:
+By default, the tool's name and title are derived from the class name. For example, `CurrentWeatherTool` will have a name of `current-weather-tool` and a title of `Current Weather Tool`. You may customize these values using the `Name` and `Title` attributes:
 
 ```php
 <?php
@@ -906,6 +940,31 @@ public function handle(Request $request): array
 }
 ```
 
+<a name="embedded-resource-responses"></a>
+#### Embedded Resource Responses
+
+Tools and prompts may embed a resource's contents directly in their response using the `embeddedResource` method. The URI, MIME type, annotations, and contents are taken from the resource's `handle` method, so the AI client receives the same contents it would receive from reading the resource, without making a separate request:
+
+```php
+return Response::embeddedResource(WeatherGuidelinesResource::class);
+```
+
+When embedding a [resource template](#resource-templates), pass the template's variables as the second argument. You may also override the resource's annotations using the `annotations` argument:
+
+```php
+return Response::embeddedResource(UserFileResource::class, ['userId' => 42, 'fileId' => 'notes.md']);
+
+return Response::embeddedResource(WeatherGuidelinesResource::class, annotations: ['priority' => 0.9]);
+```
+
+To embed text or blob content that does not belong to a resource class, chain the `asResource` method onto a `text` or `blob` response, providing the URI and an optional MIME type:
+
+```php
+return Response::text($report)->asResource('file:///reports/weather.md', 'text/markdown');
+
+return Response::blob($radar)->asResource('file:///images/radar.png', 'image/png');
+```
+
 <a name="structured-responses"></a>
 #### Structured Responses
 
@@ -982,6 +1041,48 @@ class CurrentWeatherTool extends Tool
 
 When using web-based servers, streaming responses automatically open an SSE (Server-Sent Events) stream, sending each yielded message as an event to the client.
 
+To emit standard MCP progress notifications (`notifications/progress`), yield `Response::progress` from your generator. You may provide the current progress value along with optional `total` and `message` arguments:
+
+```php
+<?php
+declare(strict_types=1);
+
+namespace App\Mcp\Tools;
+
+use Crustum\Mcp\Request;
+use Crustum\Mcp\Response;
+use Crustum\Mcp\Server\Tool;
+use Generator;
+
+class ImportFilesTool extends Tool
+{
+    /**
+     * Handle the tool request.
+     *
+     * @param \Crustum\Mcp\Request $request MCP request
+     * @return \Generator<int, \Crustum\Mcp\Response>
+     */
+    public function handle(Request $request): Generator
+    {
+        $files = (array)$request->get('files', []);
+
+        foreach ($files as $index => $file) {
+            yield Response::progress(
+                $index + 1,
+                total: count($files),
+                message: "Importing {$file}...",
+            );
+
+            $this->import($file);
+        }
+
+        yield Response::text('All files imported.');
+    }
+}
+```
+
+The server automatically attaches the request's `_meta.progressToken` to each progress notification. If the client did not include a `progressToken` with the request, progress notifications are omitted.
+
 <a name="prompts"></a>
 ## Prompts
 
@@ -1021,7 +1122,7 @@ class WeatherServer extends Server
 <a name="prompt-name-title-and-description"></a>
 #### Prompt Name, Title, and Description
 
-By default, the prompt's name and title are derived from the class name. For example, `DescribeWeatherPrompt` will have a name of `describe-weather` and a title of `Describe Weather Prompt`. You may customize these values using the `Name` and `Title` attributes:
+By default, the prompt's name and title are derived from the class name. For example, `DescribeWeatherPrompt` will have a name of `describe-weather-prompt` and a title of `Describe Weather Prompt`. You may customize these values using the `Name` and `Title` attributes:
 
 ```php
 use Crustum\Mcp\Server\Attributes\Name;
@@ -1284,7 +1385,7 @@ class WeatherServer extends Server
 <a name="resource-name-title-and-description"></a>
 #### Resource Name, Title, and Description
 
-By default, the resource's name and title are derived from the class name. For example, `WeatherGuidelinesResource` will have a name of `weather-guidelines` and a title of `Weather Guidelines Resource`. You may customize these values using the `Name` and `Title` attributes:
+By default, the resource's name and title are derived from the class name. For example, `WeatherGuidelinesResource` will have a name of `weather-guidelines-resource` and a title of `Weather Guidelines Resource`. You may customize these values using the `Name` and `Title` attributes:
 
 ```php
 use Crustum\Mcp\Server\Attributes\Description;
@@ -1421,7 +1522,7 @@ The `Request` object provides both the extracted variables and the original URI 
 
 Each resource is identified by a unique URI and has an associated MIME type that helps AI clients understand the resource's format.
 
-By default, the resource's URI is generated based on the resource's name. The default MIME type is `text/plain`. You may customize these values using the `Uri` and `MimeType` attributes:
+By default, the resource's URI is generated based on the resource's name, so `WeatherGuidelinesResource` will have a URI of `file://resources/weather-guidelines-resource`. The default MIME type is `text/plain`. You may customize these values using the `Uri` and `MimeType` attributes:
 
 ```php
 <?php
@@ -1445,7 +1546,7 @@ The URI and MIME type help AI clients determine how to process and interpret the
 <a name="resource-request"></a>
 ### Resource Request
 
-Unlike tools and prompts, resources cannot define input schemas or arguments. However, you can still interact with the request object within your resource's `handle` method — for identity checks, URI template variables, and session metadata:
+Unlike tools and prompts, resources cannot define input schemas or arguments. However, you can still interact with the request object within your resource's `handle` method for identity checks, URI template variables, and session metadata:
 
 ```php
 <?php
@@ -1775,6 +1876,109 @@ The plugin includes a dedicated Ignis skill reference for building MCP Apps at `
 
 For the complete protocol reference, including the full client-side API and schema details, see the official [MCP Apps documentation](https://modelcontextprotocol.io/extensions/apps/overview).
 
+<a name="skills"></a>
+## Skills
+
+The plugin supports serving [Agent Skills](https://agentskills.io/specification) through the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills) (`io.modelcontextprotocol/skills`). Clients discover skills via `skills/list` and `skills/get` and read their files through `resources/read`.
+
+Each skill lives in a directory containing a `SKILL.md` file with YAML frontmatter (`name` matching the directory name, and `description`) along with any supporting files:
+
+```markdown
+---
+name: release-checklist
+description: Prepare a release using the bundled checklist.
+---
+
+# Release Checklist
+
+Read [the checklist](references/checklist.md) before preparing a release.
+```
+
+You may register skill directories directly on your server using the `$skills` property. Relative paths resolve from the configured `Mcp.skills_path` base directory (default `<ROOT>/resources`), and defining `$skills` automatically advertises the skills extension and `resources` capability:
+
+```php
+use App\Mcp\Skills\ReleaseChecklist;
+use Crustum\Mcp\Server;
+
+class ProjectServer extends Server
+{
+    /**
+     * @var array<int, string|class-string<\Crustum\Mcp\Server\Skill>|\Crustum\Mcp\Server\Skill>
+     */
+    protected array $skills = [
+        'skills/house-style',
+        ReleaseChecklist::class,
+    ];
+}
+```
+
+When a skill needs conditional registration or a custom URI, scaffold a `Skill` class and `SKILL.md` file using the Bake command:
+
+```bash
+bin/cake bake mcp_skill ReleaseChecklist
+```
+
+You may define a `shouldRegister` method (resolved through the container) to hide the skill from all skill and resource endpoints when it returns `false`, and use the `#[Uri]` attribute to customize its URI (defaulting to `skill://{name}/SKILL.md`):
+
+```php
+<?php
+declare(strict_types=1);
+
+namespace App\Mcp\Skills;
+
+use Crustum\Mcp\Request;
+use Crustum\Mcp\Server\Attributes\Uri;
+use Crustum\Mcp\Server\Skill;
+
+#[Uri('skill://engineering/release-checklist/SKILL.md')]
+class ReleaseChecklist extends Skill
+{
+    public function path(): string
+    {
+        return 'skills/release-checklist';
+    }
+
+    public function shouldRegister(?Request $request = null): bool
+    {
+        return $request?->getIdentity() !== null;
+    }
+}
+```
+
+Only `SKILL.md` appears in `resources/list`, while all supporting files in the directory are readable through `resources/read`. Dotfiles and symbolic links are skipped, and each skill is limited to 512 files and 16 MiB.
+
+If your skills are not stored on disk, such as skills stored in your database, you may define them from their contents using the `Skill::make` method. The `SKILL.md` frontmatter is generated from the given name and description, and the keys of the `files` array are the paths of supporting files within the skill. Since the `$skills` property is read after your server's `boot` method runs, you may build the list for each request:
+
+```php
+use Cake\ORM\TableRegistry;
+use Crustum\Mcp\Server;
+use Crustum\Mcp\Server\Skill;
+
+class ProjectServer extends Server
+{
+    /**
+     * Bootstrap the server.
+     */
+    protected function boot(): void
+    {
+        $this->skills = TableRegistry::getTableLocator()->get('SkillRecords')
+            ->find()
+            ->all()
+            ->map(fn($record) => Skill::make(
+                name: $record->name,
+                description: $record->description,
+                instructions: $record->instructions,
+                files: [
+                    'references/checklist.md' => $record->checklist,
+                ],
+            ))
+            ->toList();
+    }
+}
+```
+
+Skills defined using `Skill::make` are served at `skill://{name}/SKILL.md` and follow the same naming rules and limits as skill directories.
+
 <a name="metadata"></a>
 ## Metadata
 
@@ -1878,6 +2082,47 @@ Icons defined via the attribute and the `icons` method are combined automaticall
 - Paths with a URI scheme, such as `https:` or `data:`, are used as-is.
 - Relative paths are resolved using `Mcp.asset_base_url` when configured, otherwise your application base URL.
 
+<a name="client-capabilities"></a>
+## Client Capabilities
+
+MCP clients advertise their capabilities during initialization and include them on requests. Inside any tool, prompt, or resource handler, you may inspect whether the connected client declared a capability using the `clientSupports` method on the `Crustum\Mcp\Request` instance, using "dot" notation for nested capabilities:
+
+```php
+use Crustum\Mcp\Request;
+use Crustum\Mcp\Response;
+
+/**
+ * Handle the tool request.
+ *
+ * @param \Crustum\Mcp\Request $request MCP request
+ * @return \Crustum\Mcp\Response
+ */
+public function handle(Request $request): Response
+{
+    if ($request->clientSupports('sampling.tools')) {
+        // ...
+    }
+
+    return Response::text('Done.');
+}
+```
+
+Capability objects declared as arrays (including empty objects such as `['sampling' => ['tools' => []]]`) evaluate to `true`. Boolean capability flags are returned as declared, so `['roots' => ['listChanged' => true]]` returns `true` for `roots.listChanged` while `['sampling' => ['enabled' => false]]` returns `false` for `sampling.enabled`.
+
+Since extension identifiers such as `io.modelcontextprotocol/ui` contain dots, you should use the `clientSupportsExtension` method to determine if the client declared an extension. This method accepts a `Crustum\Mcp\Enums\Extension` case or an extension identifier string:
+
+```php
+use Crustum\Mcp\Enums\Extension;
+
+if ($request->clientSupportsExtension(Extension::Ui)) {
+    // ...
+}
+
+if ($request->clientSupportsExtension('io.modelcontextprotocol/tasks')) {
+    // ...
+}
+```
+
 <a name="authentication"></a>
 ## Authentication
 
@@ -1885,14 +2130,31 @@ Just like routes, you can authenticate web MCP servers with middleware. Adding a
 
 This section covers external AI clients accessing **your application's MCP servers**. To connect your application to another service's MCP server using a user's credentials, see [Client Authentication](#client-authentication) instead.
 
-There are two common approaches: OAuth 2.1 via Tessera (`crustum/tessera`), or bearer-token middleware that inspects the `Authorization` header.
+There are three OAuth backends: Tessera (`crustum/tessera`), CakeDC (`cakedc/cakephp-oauth-server`), or a custom host issuer with existing clients. Both Tessera and CakeDC are soft dependencies. There is also bearer-token middleware that inspects the `Authorization` header.
 
-Web MCP endpoints are **unauthenticated until you attach middleware**. That matches the package’s role as a capability framework: local demos and STDIO servers stay easy to wire, while production hosts must opt into auth. CakeDC\Auth `bypassAuth` on `Server` only skips HTML login redirects — it is **not** MCP authorization. STDIO / `Mcp.local` servers trust the process boundary; HTTP is the public threat surface.
+Web MCP endpoints are **unauthenticated until you attach middleware**. That matches the package’s role as a capability framework: local demos and STDIO servers stay easy to wire, while production hosts must opt into auth. CakeDC\Auth `bypassAuth` on `Server` only skips HTML login redirects; it is **not** MCP authorization. STDIO / `Mcp.local` servers trust the process boundary; HTTP is the public threat surface.
+
+<a name="choosing-an-oauth-backend"></a>
+#### Choosing an OAuth Backend
+
+Set `Mcp.oauth.backend` in `config/mcp.php` to select the token issuer:
+
+| Backend | Issuer | Dynamic client registration | Advertised scopes | Protect servers with |
+| --- | --- | --- | --- | --- |
+| `tessera` (default) | `crustum/tessera` | Yes: stored clients, stateless public clients and confidential clients | `Mcp.oauth.scopes`, falling back to `[mcp:use]` | `tesseraOAuth` |
+| `cakedc` | `cakedc/cakephp-oauth-server` | No: answers `501`; CakeDC owns registration (`bin/cake oauth client add`, admin pages) | `Mcp.oauth.scopes`, otherwise the scopes of `Mcp.oauth.resource` in `OAuthServer.resources` | `cakeDcOAuth` |
+| `custom` | Host-provided issuer with existing clients | No: answers `501`; manage clients in the host issuer's storage | `Mcp.oauth.scopes`, falling back to `[mcp:use]` | Host middleware, or an injected `TesseraOAuthMiddleware` |
+
+When `backend` is `null` (the shipped default) or `auto`, the backend is detected from installed packages: `tessera` when `crustum/tessera` is present, otherwise `cakedc` when `cakedc/cakephp-oauth-server` is present, otherwise `tessera` again for backward compatibility. An unknown backend name is rejected at startup. Authorization server metadata omits `registration_endpoint` unless the backend supports dynamic registration, and `Mcp.oauth.required_scopes` defaults to the advertised scopes on every backend (set it to `[]` to validate the token only and enforce scopes per tool).
+
+Two further keys only steer the plugin's automatic route registration in `config/routes.php`: `Mcp.oauth.enabled` (default `true`) skips registering the OAuth routes from the plugin route block when set to `false`, and `Mcp.oauth.prefix` (default `'oauth'`) sets the route prefix used there. Calling `Registrar::oauthRoutes()` yourself in your routes always registers the routes with the prefix you pass, regardless of these keys — use that when you wire OAuth routes manually or need a different prefix than the shipped default.
+
+When the selected Tessera backend is not installed (for example, `backend` resolved to `tessera` by the auto-detection fallback while `crustum/tessera` is missing), MCP servers keep working and the metadata endpoints keep answering; only dynamic client registration fails cleanly with `500` (`OAuth support (Tessera) is not installed.`). Install `crustum/tessera` to enable registration, or select the `cakedc` / `custom` backend whose issuer you do provide.
 
 <a name="oauth"></a>
 ### OAuth 2.1
 
-The most robust way to protect your web-based MCP servers is with OAuth using Tessera, which acts as the OAuth authorization server for the plugin.
+The most robust way to protect your web-based MCP servers is with OAuth. The default backend is Tessera, which acts as the OAuth authorization server for the plugin. Set `Mcp.oauth.backend` to `cakedc` for `cakedc/cakephp-oauth-server`, to `custom` for a host-provided issuer, or to `null` for auto-detection by installed packages.
 
 When authenticating your MCP server via OAuth, invoke the `oauthRoutes` method to register the required OAuth2 discovery and dynamic client registration routes. Then apply your API authentication middleware to the web server registration:
 
@@ -1952,6 +2214,40 @@ EventManager::instance()->on(
 
 `applyIdentity` prefers `mcp.oauth.identity`, falling back to `identity` when the OAuth attribute is absent.
 
+<a name="new-tessera-installation"></a>
+#### New Tessera Installation
+
+If your application is not already using Tessera, follow the Tessera installation steps to add `crustum/tessera` to your application as the OAuth authorization server:
+
+```bash
+composer require crustum/tessera
+bin/cake plugin load Crustum/Tessera
+bin/cake manifest install --plugin Crustum/Tessera
+bin/cake migrations migrate
+bin/cake tessera keys
+```
+
+The plugin should be registered in your `config/plugins.php` file (the `plugin load` command above does this for you). The manifest install creates `config/tessera.php`, copies the OAuth database migrations into your application, and appends loading of `config/tessera.php` to `config/bootstrap.php`; it does not generate encryption keys, so run `bin/cake tessera keys` after migrating. You should then have a user entity implementing `OAuthenticatable` and using `HasApiTokensTrait`, Tessera's `TokenAuthenticator` registered in your host authentication service, and the encryption keys in place before moving on. See the Tessera documentation for the full installation, including setting `Tessera.userIdType` before migrating when your user ids are UUIDs or strings, and loading keys from the environment.
+
+Next, you may instruct Tessera to use MCP's provided authorization (consent) view. The plugin ships an opt-in consent template with OAuth client branding (`templates/Authorization/authorize.php`: `logo_uri` image with fallback, `client_uri` link, plus the redirect target taken from the `redirect_uri` query, falling back to the client's first registered URI, so users can see where approval sends them). Nothing enables it automatically. Opt in during application bootstrap:
+
+```php
+use Crustum\Tessera\Tessera;
+
+// In src/Application.php bootstrap()
+Tessera::authorizationView('Mcp.Authorization/authorize');
+```
+
+Alternatively, copy the template to the host app at `templates/plugin/Tessera/Authorization/authorize.php` (the host override wins by Cake convention, zero code). This view will be displayed to the end-user during authentication to reject or approve the AI agent's authentication attempt.
+
+> [!NOTE]
+> In many MCP deployments, OAuth is primarily used as a translation layer to an authenticated principal. The plugin advertises and uses a single `mcp:use` scope for MCP access by default.
+
+<a name="using-an-existing-tessera-installation"></a>
+#### Using an Existing Tessera Installation
+
+If your application is already using Tessera, MCP works within your existing installation: `oauthRoutes()` registers the well-known metadata and dynamic client registration routes pointing at your existing Tessera authorize and token endpoints, and `ensureMcpScope()` registers the `mcp:use` scope with Tessera. Existing clients must be allowed the advertised scopes. You may advertise additional scopes or adjust enforcement with `Mcp.oauth.scopes` and `Mcp.oauth.required_scopes` (see [Choosing an OAuth Backend](#choosing-an-oauth-backend)). For CakeDC Auth hosts, merge the Tessera and MCP permission fragments so anonymous clients can reach the endpoints (see [CakeDC Auth public routes](#cakedc-public-permissions) below).
+
 <a name="cakedc-public-permissions"></a>
 #### CakeDC Auth public routes
 
@@ -1976,21 +2272,96 @@ Configure the authorization server issuer and optional endpoint overrides in `co
 'oauth' => [
     'enabled' => true,
     'prefix' => 'oauth',
+    'backend' => 'tessera',
+    'scopes' => null,
+    'required_scopes' => null,
     'authorization_endpoint' => null,
     'token_endpoint' => null,
 ],
 ```
 
-Authorize and token endpoints typically live on Tessera (`/oauth/*`). MCP clients discover them through the well-known metadata served by the plugin.
+The `backend` key selects the token issuer: `tessera`, `cakedc`, `custom`, or `null` / `auto` for detection by installed packages (see [Choosing an OAuth Backend](#choosing-an-oauth-backend)). `scopes` lists the scopes advertised in OAuth metadata (defaults to `[mcp:use]`). `required_scopes` lists the scopes a bearer token must carry for MCP route middleware (defaults to the advertised scopes; set to `[]` to validate the token only and enforce scopes per tool).
 
-The plugin ships an opt-in consent template with OAuth client branding (`templates/Authorization/authorize.php`: `logo_uri` image with fallback, `client_uri` link). Nothing enables it automatically — opt in with `Tessera::authorizationView('Mcp.Authorization/authorize')`, or copy it to the host app at `templates/plugin/Tessera/Authorization/authorize.php` (the host override wins by Cake convention, zero code). The template names the redirect target (`redirect_uri` query, falling back to the client's first registered URI) so users can see where approval sends them.
+Authorize and token endpoints typically live on Tessera (`/oauth/*`). MCP clients discover them through the well-known metadata served by the plugin.
 
 The OAuth authorize and device pages send `X-Frame-Options: DENY` plus `frame-ancestors 'none'` (appended to any application CSP) via the plugin's global `AddAuthorizationFramingHeaders` middleware, so consent screens cannot be framed.
 
-> [!NOTE]
-> In many MCP deployments, OAuth is primarily used as a translation layer to an authenticated principal. The plugin advertises and uses a single `mcp:use` scope for MCP access.
-
 OAuth 2.1 is the documented authentication mechanism in the Model Context Protocol specification, and is the most widely supported among MCP clients. Prefer OAuth when your clients support it.
+
+<a name="custom-oauth-backend"></a>
+#### Custom OAuth Backend
+
+When your application already runs its own OAuth authorization server with existing clients, point the plugin at it instead of Tessera. The plugin never references the private issuer: the host validates tokens with its own middleware and only reuses the metadata endpoints and scope configuration below. Existing client IDs, secrets, and redirect URIs keep working; no client re-registration or token migration is needed.
+
+Configure the custom issuer in `config/mcp.php`:
+
+```php
+'Mcp' => [
+    'authorization_server' => env('APP_FULL_BASE_URL'),
+    'oauth' => [
+        'backend' => 'custom',
+        'scopes' => ['content:read', 'content:write'],
+        'required_scopes' => ['content:read'],
+        'authorization_endpoint' => 'https://example.com/oauth-server/authorization/request',
+        'token_endpoint' => 'https://example.com/oauth-server/authorization/access-token',
+    ],
+],
+```
+
+With `backend => custom`, `ensureMcpScope()` becomes a no-op (scope registries live with the host issuer), metadata advertises the configured `scopes`, and the Tessera route names are never consulted because explicit endpoints always win. Add each advertised scope to the allowed scopes of the existing OAuth clients that should call MCP, so the issuer keeps accepting them.
+
+Dynamic client registration mints Tessera clients, so it is disabled for custom backends: `POST /oauth/register` answers `501` when the backend is not `tessera`. Manage clients in the host issuer's own storage instead, and register metadata routes with `registration: false` when the host does not need the plugin's registration endpoint at all:
+
+```php
+$registrar->oauthRoutes($routes, registration: false);
+```
+
+Protect an MCP HTTP server with the custom issuer by injecting its league `ResourceServer`, a user loader, and the required scopes into the shipped middleware (no private issuer classes are referenced from this plugin):
+
+```php
+// config/mcp.php
+'Middleware' => [
+    'cakeDcOAuth' => [
+        'class' => \Crustum\Mcp\Server\Middleware\TesseraOAuthMiddleware::class,
+        'apply' => false,
+    ],
+],
+```
+
+```php
+use Crustum\Mcp\Server\Middleware\TesseraOAuthMiddleware;
+use League\OAuth2\Server\ResourceServer;
+
+$container->addShared(TesseraOAuthMiddleware::class, fn(): TesseraOAuthMiddleware => new TesseraOAuthMiddleware(
+    new ResourceServer($accessTokenRepository, $publicKey),
+    static fn(int|string $id): ?object => $users->findById($id),
+    ['content:read'],
+));
+```
+
+The `applyIdentity` listener and the `$request->getIdentity()` contract are backend-independent, so wire the same event listener as for Tessera and read the principal in tools unchanged.
+
+<a name="cakedc-backend"></a>
+#### CakeDC Backend
+
+When your application already runs `cakedc/cakephp-oauth-server`, set the backend to `cakedc`:
+
+```php
+'Mcp' => [
+    'oauth' => [
+        'backend' => 'cakedc',
+        'resource' => 'https://example.com/mcp',
+    ],
+],
+```
+
+Install the backend as a soft dependency:
+
+```bash
+composer require cakedc/cakephp-oauth-server:^2.0
+```
+
+Declare the MCP endpoint as a resource in `OAuthServer.resources` with explicit `scopes`, `implies`, and `defaultScopes`. Set `OAuthServer.tokenPaths` to cover `/mcp` and wire `OAuthServer::csrfSkip()` in your `CsrfProtectionMiddleware`. Protect MCP routes with the `cakeDcOAuth` alias, wire `CakeDcOAuthMiddleware::applyIdentity()` on `Mcp.RequestBuilding`, and manage clients with `bin/cake oauth client add`. Dynamic client registration stays owned by CakeDC, so MCP `POST /oauth/register` answers `501` in this mode and metadata omits `registration_endpoint`.
 
 <a name="rate-limiting-oauth-routes"></a>
 #### Rate Limiting OAuth Routes
@@ -2095,6 +2466,101 @@ public function handle(Request $request): Response
 ```
 
 Throwing authentication or authorization exceptions from handlers is also supported: unauthenticated and forbidden failures are mapped to MCP error responses by the server.
+
+For guidance on securing MCP clients and servers, see the MCP [Security Best Practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices).
+
+<a name="per-tool-authorization"></a>
+### Per-Tool Authorization
+
+In addition to checks inside `handle()`, you may gate whole tools per caller with a server-level authorizer. The gate runs before listing and before every call (including searchable catalog tools), and denied tools are invisible in `tools/list` and answer `tools/call` exactly like unknown tools, so callers cannot probe for their existence:
+
+```php
+<?php
+declare(strict_types=1);
+
+namespace App\Mcp\Authorization;
+
+use Crustum\Mcp\Server\Authorization\ToolAuthorizerInterface;
+
+class WeatherAuthorizer implements ToolAuthorizerInterface
+{
+    public function canCall(mixed $identity, string $tool): bool
+    {
+        return $identity !== null && $identity->can('use-mcp-tool', $tool);
+    }
+}
+```
+
+Attach it to a server; every named server carries its own gate:
+
+```php
+use App\Mcp\Authorization\WeatherAuthorizer;
+use Crustum\Mcp\Server;
+
+class WeatherServer extends Server
+{
+    protected ToolAuthorizerInterface|string|null $authorizer = WeatherAuthorizer::class;
+
+    protected array $tools = [
+        // ...
+    ];
+}
+```
+
+The value may be an instance or class-string (resolved through the container when possible). Without a server authorizer, the shared `Mcp.authorization.authorizer` config applies; without either, every call is allowed, exactly as before. `shouldRegister()` keeps its meaning (whether a primitive is registered at all), while the gate decides whether the current caller may use it. Local STDIO dispatches skip the gate by default; set `Mcp.authorization.trusted` to `false` to enforce it everywhere, or `true` to skip it everywhere.
+
+<a name="audit-log"></a>
+### Audit Log
+
+The audit log records who called what, on both sides of the plugin: incoming calls to your servers (`direction: in`) and outgoing calls your clients make to external MCP servers (`direction: out`). It is off by default; enabling it never changes wire behavior, only records it.
+
+Enable auditing per server by overriding one static method. There is no global on/off switch:
+
+```php
+use Crustum\Mcp\Server;
+use Crustum\Mcp\Server\Audit\AuditSettings;
+
+class WeatherServer extends Server
+{
+    public static function auditSettings(): ?AuditSettings
+    {
+        return new AuditSettings(methods: ['tools/call']);
+    }
+
+    protected array $tools = [
+        // ...
+    ];
+}
+```
+
+Shared technical knobs live in `config/mcp.php` and apply as defaults: `log` (write one line per call), `arguments` (record call arguments), `redact` (argument names redacted at any depth, case-insensitive), `maxLength` (longest string value kept), and `client_identity` (optional callable mapping an outgoing client to an identity). Server settings merge over them; lists such as `redact` combine.
+
+Each audited call dispatches a `Mcp.audit` event on the global event manager with the record as data, and, when `log` is true, writes one line under the `mcp_audit` scope through the dedicated PSR-3 `AuditLogger` (mirroring how the plugin logs under `mcp`):
+
+```
+MCP in tools/call find-order ok 34ms identity=12 client=- session=- request=2 args={"number":"A-1042"}
+```
+
+The record carries `method`, `direction`, `name`, `outcome` (`ok`, `tool_error`, `invalid`, `denied`, `error`, `unauthorized`, `insufficient_scope` on the server; `ok`, `tool_error`, `unauthorized`, `error` on the client), `identity`, `client`, `session`, `request`, redacted and capped `arguments`, `error`, and `durationMs`. A throwing event listener never breaks the call: the failure is logged under `mcp` and the call goes on. Denied calls are recorded as `denied` while answering the wire exactly like unknown tools, so callers cannot probe for hidden tools but your log can tell them apart.
+
+Per-tool control uses the `#[AuditLog]` attribute next to the other primitive attributes. `#[AuditLog(enabled: false)]` opts a noisy or sensitive tool out of recording entirely; `#[AuditLog(redact: ['patientId'])]` adds redacted names for that tool only, merged over the configured list. Inside searchable catalogs the outer `execute_tools` / `search_tools` call is recorded as one unit; inner per-tool attributes are ignored there (the gate still applies per inner tool), so tools that need individual records should be called directly.
+
+Refused calls never reach a handler, so they are recorded by middleware instead. List the shipped `auditRefusal` alias on audited servers after body parsing and before auth middleware; it records `unauthorized` (401) and `insufficient_scope` (403) answers with the called method and name, and passes everything else through untouched.
+
+Outgoing calls are audited per client with a fluent opt-in:
+
+```php
+$client = Client::web('https://api.example.com/mcp')->withAudit();
+
+ClientManager::getInstance()->registerClient(
+    'warehouse',
+    fn() => Client::web('https://api.example.com/mcp')->withAudit(['redact' => ['apiKey']]),
+);
+```
+
+The record's `client` is the registered name, or the server URL for ad-hoc clients. Unlisted clients record nothing.
+
+To store records in a database instead of (or in addition to) the log file, listen for `Mcp.audit` in `Application::bootstrap()` and save `$event->getData()` with `TableRegistry`. Set `audit.log` to `false` if the table is the only record you want. On a busy server, a queue job or a log shipper keeps the write path out of the request; the log line also carries the `mcp` scope so an `mcp` engine receives it alongside the `mcp_audit` file.
 
 For guidance on securing MCP clients and servers, see the MCP [Security Best Practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices).
 
@@ -2542,7 +3008,7 @@ $response->assertHasNoErrors();
 You may assert that a response contains specific metadata using the `assertName()`, `assertTitle()`, and `assertDescription()` methods:
 
 ```php
-$response->assertName('current-weather');
+$response->assertName('current-weather-tool');
 $response->assertTitle('Current Weather Tool');
 $response->assertDescription('Fetches the current weather forecast for a specified location.');
 ```

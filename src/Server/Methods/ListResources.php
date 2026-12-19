@@ -7,6 +7,8 @@ use Cake\Validation\Validator;
 use Crustum\Mcp\Server\Contracts\Method;
 use Crustum\Mcp\Server\Pagination\CursorPaginator;
 use Crustum\Mcp\Server\ServerContext;
+use Crustum\Mcp\Server\Skill;
+use Crustum\Mcp\Server\Skills\SkillResource;
 use Crustum\Mcp\Transport\JsonRpcRequest;
 use Crustum\Mcp\Transport\JsonRpcResponse;
 
@@ -36,8 +38,12 @@ class ListResources implements Method
 
         $request->validate($validator);
 
+        $resources = $context->resources()->append(
+            $context->skills()->map(fn(Skill $skill): SkillResource => $skill->resource('SKILL.md')),
+        );
+
         $paginator = new CursorPaginator(
-            items: $context->resources(),
+            items: $resources,
             perPage: $context->perPage($request->get('per_page')),
             cursor: $request->cursor(),
         );

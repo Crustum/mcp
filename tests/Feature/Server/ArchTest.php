@@ -55,7 +55,7 @@ it('uses strict types and avoids debug helpers in shipped source', function (): 
         $contents = (string)file_get_contents($path);
 
         expect($contents)->toContain('declare(strict_types=1);')
-            ->and($contents)->not->toMatch('/\b(die|dd|dump|var_dump)\s*\(/');
+            ->and($contents)->not->toMatch('/(?<!::)\b(die|dd|dump|var_dump)\s*\(/');
     }
 });
 

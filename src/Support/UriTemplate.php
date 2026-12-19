@@ -91,6 +91,25 @@ class UriTemplate implements Stringable
     }
 
     /**
+     * Expand template variables into a URI.
+     *
+     * @param array<string, mixed> $variables Template variables
+     * @return string
+     */
+    public function expand(array $variables): string
+    {
+        return (string)preg_replace_callback('/\{(\w+)}/', function (array $matches) use ($variables): string {
+            $value = $variables[$matches[1]] ?? null;
+
+            if ((!is_string($value) && !is_int($value)) || $value === '') {
+                throw new InvalidArgumentException("Missing a value for the [{$matches[1]}] variable of URI template [{$this->template}].");
+            }
+
+            return rawurlencode((string)$value);
+        }, $this->template);
+    }
+
+    /**
      * Get the variable names used by the template.
      *
      * @return list<string>

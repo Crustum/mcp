@@ -180,5 +180,7 @@ class ContainerInvoker
         $request->setMeta($current->meta());
         $request->setUri($current->uri());
         $request->setIdentity($current->getIdentity());
+        $request->setInputResponses($current->inputResponses());
+        $request->shareStateWith($current);
     }
 }

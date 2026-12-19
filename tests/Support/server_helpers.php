@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use Crustum\Mcp\Test\Fixtures\ArrayTransport;
 use Crustum\Mcp\Test\Fixtures\ExampleServer;
+use Crustum\Mcp\Transport\JsonRpcRequest;
 
 /**
  * Build the protocol metadata carried by every request.
@@ -25,19 +26,12 @@ function protocolMeta(): array
  */
 function mcpHeaders(array $message): array
 {
-    $params = $message['params'] ?? [];
+    $request = new JsonRpcRequest($message['id'] ?? 0, $message['method'], $message['params'] ?? []);
 
-    $name = match ($message['method']) {
-        'tools/call', 'prompts/get' => $params['name'] ?? null,
-        'resources/read' => $params['uri'] ?? null,
-        default => null,
-    };
-
-    return array_filter([
+    return [
         'MCP-Protocol-Version' => '2026-07-28',
-        'Mcp-Method' => $message['method'],
-        'Mcp-Name' => $name,
-    ], fn(?string $value): bool => $value !== null);
+        ...$request->mirroredHeaders(),
+    ];
 }
 
 /**
@@ -90,6 +84,26 @@ function expectedDiscoverResponse(): array
                     'version' => '0.0.1',
                 ],
             ],
+        ],
+    ];
+}
+
+/**
+ * Build a JSON-RPC tools/call request payload for the mirrored-header tool.
+ *
+ * @param array<string, mixed> $arguments Tool arguments
+ * @return array<string, mixed>
+ */
+function mirroredHeaderToolMessage(array $arguments): array
+{
+    return [
+        'jsonrpc' => '2.0',
+        'id' => 7,
+        'method' => 'tools/call',
+        'params' => [
+            'name' => 'mirrored-header-tool',
+            'arguments' => $arguments,
+            '_meta' => protocolMeta(),
         ],
     ];
 }

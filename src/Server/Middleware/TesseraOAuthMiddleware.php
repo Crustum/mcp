@@ -9,6 +9,7 @@ use Cake\ORM\Locator\LocatorAwareTrait;
 use Crustum\Mcp\Event\McpRequestBuildingEvent;
 use Crustum\Mcp\Server\Registrar;
 use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpConfig;
 use Crustum\Mcp\Support\OAuthDebugLog;
 use Crustum\Tessera\AccessToken;
 use Crustum\Tessera\Contracts\OAuthenticatable;
@@ -25,7 +26,12 @@ use RuntimeException;
 use Throwable;
 
 /**
- * Protects MCP HTTP routes with Tessera bearer tokens scoped to mcp:use.
+ * Protects MCP HTTP routes with bearer tokens scoped for MCP access.
+ *
+ * Default backend is Tessera (`ResourceServer` from the container, scope
+ * `mcp:use`). Hosts on a custom issuer reuse this middleware without any
+ * private issuer reference from this plugin: inject that issuer's league
+ * `ResourceServer`, a user loader callable, and the required scopes.
  *
  * Returns JSON 401/403 so `AddWwwAuthenticateHeader` can annotate the response.
  * Attaches the access token and, when resolvable, the OAuth user on
@@ -49,10 +55,12 @@ class TesseraOAuthMiddleware implements MiddlewareInterface
     /**
      * @param \League\OAuth2\Server\ResourceServer|null $server Resource server (container when null)
      * @param (callable(int|string): (\Crustum\Tessera\Contracts\OAuthenticatable|null))|null $userResolver Optional user loader
+     * @param array<int, mixed>|null $requiredScopes Required token scopes (config `Mcp.oauth.required_scopes` when null)
      */
     public function __construct(
         protected ?ResourceServer $server = null,
         protected $userResolver = null,
+        protected ?array $requiredScopes = null,
     ) {
     }
 
@@ -91,8 +99,15 @@ class TesseraOAuthMiddleware implements MiddlewareInterface
             }
 
             $token = AccessToken::fromPsrRequest($validatedRequest);
-            if ($token->cant(Registrar::OAUTH_SCOPE)) {
-                throw new MissingScopeException(Registrar::OAUTH_SCOPE);
+            $missing = [];
+            foreach ($this->requiredScopes() as $scope) {
+                if ($token->cant($scope)) {
+                    $missing[] = $scope;
+                }
+            }
+
+            if ($missing !== []) {
+                throw new MissingScopeException($missing);
             }
 
             $request = $request->withAttribute(self::TOKEN_ATTRIBUTE, $token);
@@ -123,6 +138,9 @@ class TesseraOAuthMiddleware implements MiddlewareInterface
 
     /**
      * Resolve the Tessera resource server from the constructor or MCP container.
+     *
+     * Hosts on a custom issuer inject their own league `ResourceServer`
+     * instead; this plugin never references private issuer classes.
      *
      * @return \League\OAuth2\Server\ResourceServer
      * @throws \RuntimeException When ResourceServer is not bound
@@ -165,7 +183,7 @@ class TesseraOAuthMiddleware implements MiddlewareInterface
         }
 
         $alias = Configure::read('Tessera.usersTable')
-            ?? Configure::read('Mcp.oauth.usersTable')
+            ?? McpConfig::read('oauth.usersTable')
             ?? 'Users';
         if (!is_string($alias) || $alias === '') {
             $alias = 'Users';
@@ -176,6 +194,23 @@ class TesseraOAuthMiddleware implements MiddlewareInterface
             ->first();
 
         return $user instanceof OAuthenticatable ? $user : null;
+    }
+
+    /**
+     * Required token scopes, defaulting to `Mcp.oauth.required_scopes`.
+     *
+     * @return list<string>
+     */
+    protected function requiredScopes(): array
+    {
+        if (is_array($this->requiredScopes)) {
+            return array_values(array_unique(array_filter(
+                $this->requiredScopes,
+                static fn(mixed $scope): bool => is_string($scope) && $scope !== '',
+            )));
+        }
+
+        return Registrar::requiredScopes();
     }
 
     /**

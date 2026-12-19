@@ -33,7 +33,8 @@ trait ResolvesResourcesTrait
             fn(Resource $template): bool => $template instanceof HasUriTemplate
                 && ((string)$template->uriTemplate() === $uri
                     || $template->uriTemplate()->match($uri) !== null),
-        )->first();
+        )->first()
+            ?? $context->skillResource($uri);
 
         if (!$resource) {
             throw new InvalidArgumentException("Resource [{$uri}] not found.");

@@ -4,6 +4,7 @@ use Crustum\Mcp\Request;
 use Crustum\Mcp\Response;
 use Crustum\Mcp\Server;
 use Crustum\Mcp\Server\Tool;
+use Crustum\Mcp\Test\Fixtures\EmbeddedResourceTool;
 use PHPUnit\Framework\AssertionFailedError;
 use PHPUnit\Framework\ExpectationFailedException;
 
@@ -11,6 +12,7 @@ class HotelT extends Server
 {
     protected array $tools = [
         BookingTool::class,
+        EmbeddedResourceTool::class,
     ];
 }
 
@@ -107,4 +109,10 @@ it('fails if the tool is not registered due the should register method', functio
     $response->assertHasErrors([
         'Tool [booking-tool] not found.',
     ]);
+});
+
+it('may assert that embedded resource contents are seen', function (): void {
+    HotelT::tool(EmbeddedResourceTool::class)
+        ->assertSee(['Here are the notes.', '# Daily Plan', '# Standup'])
+        ->assertDontSee('file:///notes/standup.md');
 });

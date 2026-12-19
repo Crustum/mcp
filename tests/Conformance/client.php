@@ -11,7 +11,14 @@ $base = dirname(__DIR__, 2);
 
 require_once $base . '/vendor/autoload.php';
 
+use Cake\Http\Client as CakeHttp;
+use Cake\Http\Session;
 use Crustum\Mcp\Client;
+use Crustum\Mcp\Client\Exception\AuthorizationRequiredException;
+use Crustum\Mcp\Client\Exception\OAuthException;
+use Crustum\Mcp\Client\OAuth\OAuthClient;
+use Crustum\Mcp\Client\OAuth\OAuthConfig;
+use Crustum\Mcp\Client\OAuth\TokenSet;
 use Crustum\Mcp\Client\Primitives\Tool;
 
 $url = $argv[1] ?? null;
@@ -33,9 +40,62 @@ $log = function (string $message) use ($scenario): void {
 
 $log(sprintf('start url=%s', $url));
 
-$client = Client::web($url)->withTimeout(30);
+$context = json_decode(getenv('MCP_CONFORMANCE_CONTEXT') ?: '{}', true) ?: [];
 
-try {
+$session = new Session(['defaults' => 'php', 'cookie' => 'mcp_conformance']);
+
+$token = null;
+
+$client = Client::web($url)
+    ->withTimeout(30)
+    ->withToken(function () use (&$token): ?string {
+        return $token?->accessToken;
+    });
+
+$authorize = function (AuthorizationRequiredException $exception) use ($url, $scenario, $context, $log, $session): TokenSet {
+    $oauth = new class(
+        new OAuthConfig(
+            clientId: $context['client_id'] ?? null,
+            clientSecret: $context['client_secret'] ?? null,
+            redirectUri: 'http://localhost/callback',
+        ),
+        $url,
+        $exception->resourceMetadataUrl(),
+        $exception->scope(),
+        session: $session,
+        clientIdMetadataUrl: 'https://conformance-test.local/client-metadata.json',
+    ) extends OAuthClient {
+        protected function isPubliclyResolvable(string $host): bool
+        {
+            return true;
+        }
+    };
+
+    if ($scenario === 'auth/client-credentials-basic') {
+        $log('requesting client_credentials token');
+
+        return $oauth->clientCredentials();
+    }
+
+    $authorizeUrl = $oauth->redirect()->getHeaderLine('Location');
+
+    parse_str((string)parse_url($authorizeUrl, PHP_URL_QUERY), $authorizeQuery);
+
+    $log(sprintf('authorizing with scope [%s]', $authorizeQuery['scope'] ?? ''));
+
+    $location = (new CakeHttp(['redirect' => false]))->get($authorizeUrl)->getHeaderLine('Location');
+
+    if ($location === '') {
+        throw new OAuthException('The authorization endpoint did not redirect back to the client.');
+    }
+
+    parse_str((string)parse_url($location, PHP_URL_QUERY), $callbackQuery);
+
+    /** @var array<string, mixed> $callbackQuery */
+    return $oauth->exchangeCallback($callbackQuery, $session);
+};
+
+$run = function () use ($client, $scenario, $context, $log): void {
     $client->connect();
 
     $log(sprintf('connected using %s', $client->protocolVersion()->value));
@@ -43,8 +103,6 @@ try {
     $tools = $client->tools();
 
     $log(sprintf('listed %d tools', $tools->count()));
-
-    $context = json_decode(getenv('MCP_CONFORMANCE_CONTEXT') ?: '{}', true) ?: [];
 
     $jsonSchemaTool = $tools->filter(
         fn(Tool $tool): bool => $tool->name === 'json_schema_2020_12_tool'
@@ -69,6 +127,24 @@ try {
         $client->callTool($tool ?? $call['name'], $call['arguments'] ?? []);
 
         $log(sprintf('called tool %s', $call['name']));
+    }
+};
+
+try {
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $run();
+
+            break;
+        } catch (AuthorizationRequiredException $exception) {
+            if ($attempt > 3) {
+                throw $exception;
+            }
+
+            $log(sprintf('authorization required: %s', $exception->getMessage()));
+
+            $token = $authorize($exception);
+        }
     }
 
     $client->disconnect();

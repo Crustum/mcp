@@ -12,16 +12,21 @@
     "require": {
         "php": ">=8.2",
         "cakephp/cakephp": "^5.4",
-        "crustum/tessera": "^1.0",
         "crustum/json-schema": "^1.0",
         "symfony/polyfill-php84": "^1.31",
-        "symfony/process": "^7.4.5|^8.0.5"
+        "symfony/mime": "^7.4|^8.0",
+        "symfony/process": "^7.4.5|^8.0.5",
+        "symfony/yaml": "^7.4|^8.0"
     },
     "require-dev": {
         "boundwize/structarmed": "^0.14",
+        "cakedc/cakephp-oauth-server": "^2.0",
+        "cakedc/oauth-server": "^1.3",
         "cakephp/bake": "^3.0",
+        "cakephp/authorization": "^3.5",
         "cakephp/cakephp-codesniffer": "^5.0",
         "crustum/plugin-manifest": "^1.2",
+        "crustum/tessera": "^1.0",
         "jasonmccreary/double": "1.0",
         "pestphp/pest": "^3.0",
         "pestphp/pest-plugin-type-coverage": "^3.0",
@@ -74,7 +79,11 @@
     "minimum-stability": "dev",
     "prefer-stable": true,
     "suggest": {
-        "crustum/plugin-manifest": "CakePHP plugin installer"
+        "crustum/plugin-manifest": "CakePHP plugin installer",
+        "crustum/tessera": "OAuth 2.1 backend tessera with mcp:use scope and DCR",
+        "league/oauth2-server": "OAuth 2.1 resource server for the tesseraOAuth middleware (provided by crustum/tessera)",
+        "cakedc/cakephp-oauth-server": "OAuth 2.1 backend cakedc with per-resource scopes",
+        "cakedc/oauth-server": "Core server used by the cakedc backend"
     },
     "config": {
         "allow-plugins": {

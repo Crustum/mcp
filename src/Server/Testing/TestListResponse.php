@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Server\Testing;
 
+use Crustum\Mcp\Support\ContainerRegistry;
 use PHPUnit\Framework\Assert;
 
 /**
@@ -31,7 +32,7 @@ class TestListResponse
         $classes = is_array($classes) ? $classes : [$classes];
 
         foreach ($classes as $class) {
-            $name = (new $class())->name();
+            $name = ContainerRegistry::make($class)->name();
 
             Assert::assertContains($name, $itemNames, "The expected class [{$class}] was not found in the response content.");
         }
@@ -50,7 +51,7 @@ class TestListResponse
         $classes = is_array($classes) ? $classes : [$classes];
 
         foreach ($classes as $class) {
-            $name = (new $class())->name();
+            $name = ContainerRegistry::make($class)->name();
 
             Assert::assertNotContains($name, $itemNames, "The expected class [{$class}] was found in the response content.");
         }

@@ -3,10 +3,10 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Server\Middleware;
 
-use Cake\Core\Configure;
 use Cake\Http\Response;
 use Crustum\Mcp\Enums\ErrorCode;
 use Crustum\Mcp\Server\ServerUrl;
+use Crustum\Mcp\Support\McpConfig;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\MiddlewareInterface;
@@ -61,7 +61,7 @@ class ValidateOrigin implements MiddlewareInterface
             return true;
         }
 
-        $configured = Configure::read('Mcp.allowed_origins', []);
+        $configured = McpConfig::read('allowed_origins', []);
 
         if (!is_array($configured)) {
             $configured = [$configured];

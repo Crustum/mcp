@@ -5,6 +5,107 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0]
+
+### Added
+
+- Multiple OAuth backends: `Mcp.oauth.backend` selects the token issuer
+  (`tessera`, `cakedc` or `custom`, with `null` auto-detection by installed
+  packages), and `Mcp.oauth.resource` selects the CakeDC resource identifier.
+  `Mcp.oauth.scopes` lists the scopes advertised in OAuth metadata (defaults
+  to `[mcp:use]`), and `Mcp.oauth.required_scopes` lists the scopes a bearer
+  token must carry for MCP route middleware (defaults to the advertised
+  scopes; set to `[]` to validate the token only and enforce scopes per
+  tool). The backend seam (`OAuthBackendInterface`, `BackendFactory`,
+  `TesseraBackend`, `CakeDcBackend`, `CustomBackend`, `IdentityAdapter`)
+  keeps tools backend-agnostic via `$request->getIdentity()`; with a
+  non-Tessera backend, scope seeding and Tessera route lookups are skipped.
+  Dynamic client registration stays Tessera-only (answers `501` for
+  `cakedc` and `custom`, clients are managed in the issuer's own storage)
+  and metadata omits `registration_endpoint` when unsupported. The new
+  `cakeDcOAuth` middleware alias validates via `CakeDC\OAuthServer` without
+  a hard dependency, and `TesseraOAuthMiddleware` accepts an injected league
+  `ResourceServer`, user loader, and required scopes, so hosts can validate
+  third-party tokens without private issuer references inside the plugin.
+- Package dependencies: `crustum/tessera` and `league/oauth2-server` moved
+  from `require` to `suggest`; the `tesseraOAuth` middleware is only added
+  when the Tessera backend (which provides the league resource server) or a
+  custom issuer supplying its own is installed.
+- Stateless dynamic client registration: the new `Mcp.stateless_clients`
+  config (default `true`) makes public registrations return an encrypted
+  client ID without storing a client row; the row is created only when a
+  user approves the authorization. Falls back to stored registration when
+  stateless clients are disabled, the repository customizes creation, the
+  client model carries default scopes, creation listeners are registered,
+  UUID clients are off, or the clients table has no `grant_types` column.
+- Confidential dynamic client registration: requesting
+  `client_secret_basic` or `client_secret_post` as the
+  `token_endpoint_auth_method` registers a confidential client and returns
+  its one-time `client_secret` with `Cache-Control: no-store`; missing,
+  `none` or unsupported methods keep registering public clients, and a
+  non-string method is rejected as invalid client metadata. Confidential
+  registrations always store the client, even when stateless clients are
+  available, and a stored client is removed again when the repository
+  returns no plain secret.
+- Wildcard redirect domains: `Mcp.redirect_domains` entries may contain
+  `*` in the host or path (for example `https://*.example.com/*`). Host
+  matching is case-insensitive, path and query match as wildcard patterns,
+  dot-segment escapes (plain or percent-encoded) are rejected, and all
+  other URL parts must match exactly.
+- Hidden tools answered through searchable catalogs now use the exact
+  not-found response of unknown tools, so `execute_tools` can no longer
+  be probed to learn that a hidden tool exists.
+- `prompts/get` validates required prompt arguments before calling the
+  handler: a missing required argument (including an explicit `null`)
+  answers `-32602` with the missing argument names.
+- OAuth discovery resolves hosts even when an HTTPS proxy is configured,
+  so endpoints resolving to private or internal addresses are still
+  rejected instead of being smuggled through the proxy exemption.
+- OAuth discovery accepts an authorization server issuer that differs
+  from the advertised issuer by a single trailing slash; double slashes
+  and different paths or hosts still reject.
+- Server-side stateless input requests (elicitation): handlers can call
+  `$request->ask()` for form input, `$request->remember()` for state that
+  survives across rounds, and `$request->canAsk()` to check the declared
+  client capability. Unanswered input is returned as an
+  `input_required` result carrying the input requests (elicitation,
+  sampling or roots, including several at once) and a sealed, expiring
+  `requestState` bound to the server, method, target, arguments,
+  principal and OAuth client; tampered, foreign or expired states are
+  rejected with `-32602`, legacy clients are refused with a standard
+  error naming the required protocol version, and unsupported methods
+  are refused. Missing client capabilities answer `-32021` with the
+  required capabilities. Accepted answers are validated against the
+  requested schema (presence, strict JSON types, enum and const values,
+  min/max, formats, enum array items) and undeclared content is dropped;
+  responses expose `accepted()`/`declined()`/`cancelled()`, content
+  access and `validate()`. Streamed handlers are supported, caching
+  hints are omitted on input-required results, searchable catalog tools
+  cannot ask (they see no elicitation/sampling/roots capabilities and
+  fail with an input-not-supported result), and server test responses
+  gained `assertInputRequired()`, `assertElicits()`, `respond()`,
+  `decline()`, `cancel()` and `respondWith()` for round-trip tests.
+- Per-tool authorization gate (opt-in, allow-all by default): servers may
+  declare a `$authorizer` (instance or class-string of
+  `ToolAuthorizerInterface`), falling back to the shared
+  `Mcp.authorization.authorizer` config. The gate filters `tools/list`
+  before pagination, answers denied `tools/call` exactly like unknown
+  tools, and covers searchable catalog search and execution (denied names
+  reuse the not-found shape). Nested dispatches inherit the outer identity,
+  and local STDIO transports skip the gate unless `Mcp.authorization.trusted`
+  is set to `false`.
+- Audit log (opt-in, off by default) for both directions: servers opt in
+  per class via `Server::auditSettings()`, clients via
+  `Client::withAudit()` (named clients keep their name in the record).
+  Each audited call dispatches `Mcp.audit` with a redacted, capped record
+  and — when enabled — writes one line under the new `mcp_audit` scope,
+  with a plugin-registered FileLog fallback. Outcomes distinguish `ok`,
+  `tool_error`, `invalid`, `denied`, `error`, `unauthorized`, and
+  `insufficient_scope`; gate denials stay indistinguishable on the wire.
+  `#[AuditLog]` opts tools out or adds per-tool redaction, catalog bulk
+  calls are recorded under the outer tool name, and the new
+  `auditRefusal` middleware records refused calls before dispatch.
+
 ## [1.3.0]
 
 ### Added

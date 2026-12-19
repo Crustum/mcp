@@ -37,11 +37,17 @@ class ValidateMcpHeaders implements MiddlewareInterface
             params: is_array($body['params'] ?? null) ? $body['params'] : [],
         );
 
-        if ($message->isLegacy()) {
-            return $this->unsupportedLegacyVersion($request, $body['id']) ?? $handler->handle($request);
+        $legacyResponse = $message->isLegacy() ? $this->unsupportedLegacyVersion($request, $body['id']) : null;
+
+        if ($legacyResponse instanceof Response) {
+            return $legacyResponse;
         }
 
-        $mismatch = $this->mismatch($request, RequestHeader::PROTOCOL_VERSION, $message->meta()[MetaKey::PROTOCOL_VERSION->value] ?? null, true)
+        // Legacy clients may omit the method and name headers, but any they send must still match the body.
+        $mismatch = $message->isLegacy()
+            ? $this->mismatch($request, RequestHeader::METHOD, $message->method, false)
+                ?? $this->mismatch($request, RequestHeader::NAME, $message->name(), false)
+            : $this->mismatch($request, RequestHeader::PROTOCOL_VERSION, $message->meta()[MetaKey::PROTOCOL_VERSION->value] ?? null, true)
             ?? $this->mismatch($request, RequestHeader::METHOD, $message->method, true)
             ?? $this->mismatch($request, RequestHeader::NAME, $message->name(), $message->requiresName());
 
@@ -161,6 +167,10 @@ class ValidateMcpHeaders implements MiddlewareInterface
 
         if ($value === '') {
             return $required ? "Header mismatch: The [{$header->value}] header is required." : null;
+        }
+
+        if (!HeaderValue::isSafe($value)) {
+            return "Header mismatch: The [{$header->value}] header value contains invalid characters.";
         }
 
         $headerValue = $header === RequestHeader::NAME

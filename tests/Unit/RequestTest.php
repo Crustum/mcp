@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 use Cake\Validation\Validator;
+use Crustum\Mcp\Enums\Extension;
+use Crustum\Mcp\Enums\MetaKey;
 use Crustum\Mcp\Exception\ValidationException;
 use Crustum\Mcp\Request;
 
@@ -241,4 +243,27 @@ it('supports method chaining with merge and setUri', function (): void {
     expect($request->uri())->toBe('file://resources/test')
         ->and($request->get('name'))->toBe('Alice')
         ->and($request->get('age'))->toBe(30);
+});
+
+it('reports boolean client capabilities as declared', function (): void {
+    $request = new Request(meta: [
+        MetaKey::CLIENT_CAPABILITIES->value => ['roots' => ['listChanged' => true], 'sampling' => ['enabled' => false]],
+    ]);
+
+    expect($request->clientSupports('roots.listChanged'))->toBeTrue()
+        ->and($request->clientSupports('sampling.enabled'))->toBeFalse()
+        ->and($request->clientSupports('roots'))->toBeTrue()
+        ->and($request->clientSupports('elicitation'))->toBeFalse()
+        ->and((new Request())->clientSupports('roots'))->toBeFalse();
+});
+
+it('reports client extensions by id', function (): void {
+    $request = new Request(meta: [
+        MetaKey::CLIENT_CAPABILITIES->value => ['extensions' => ['io.modelcontextprotocol/ui' => [], 'io.modelcontextprotocol/tasks' => []]],
+    ]);
+
+    expect($request->clientSupportsExtension(Extension::Ui))->toBeTrue()
+        ->and($request->clientSupportsExtension('io.modelcontextprotocol/tasks'))->toBeTrue()
+        ->and($request->clientSupportsExtension(Extension::Skills))->toBeFalse()
+        ->and((new Request)->clientSupportsExtension(Extension::Ui))->toBeFalse();
 });

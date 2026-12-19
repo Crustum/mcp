@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace Crustum\Mcp\Transport;
 
+use Cake\I18n\DateTime;
+use Cake\Utility\Security;
 use Cake\Validation\Validator;
 use Crustum\Mcp\Contracts\Arrayable;
 use Crustum\Mcp\Enums\ErrorCode;
@@ -11,7 +13,13 @@ use Crustum\Mcp\Enums\RequestHeader;
 use Crustum\Mcp\Exception\JsonRpcException;
 use Crustum\Mcp\Exception\ValidationException;
 use Crustum\Mcp\Request;
+use Crustum\Mcp\Server\Elicitations\ElicitResponse;
+use Crustum\Mcp\Server\McpRequestBuilder;
+use Crustum\Mcp\Support\ContainerRegistry;
+use Crustum\Mcp\Support\McpContainerBindings;
 use Crustum\Mcp\Support\ValidationMessages;
+use JsonException;
+use Throwable;
 
 /**
  * JSON-RPC request message.
@@ -20,6 +28,27 @@ use Crustum\Mcp\Support\ValidationMessages;
  */
 class JsonRpcRequest implements Arrayable
 {
+    /**
+     * Seconds a sealed request state stays valid.
+     *
+     * @var int
+     */
+    protected const REQUEST_STATE_TTL = 3600;
+
+    /**
+     * Memoized request-state scope hash.
+     *
+     * @var string|null
+     */
+    private ?string $scope = null;
+
+    /**
+     * Server class the request state is bound to.
+     *
+     * @var string|null
+     */
+    private ?string $server = null;
+
     /**
      * Create a new JSON-RPC request.
      *
@@ -204,8 +233,23 @@ class JsonRpcRequest implements Arrayable
         return match ($this->method) {
             'tools/call', 'prompts/get' => 'name',
             'resources/read' => 'uri',
+            'tasks/get', 'tasks/update', 'tasks/cancel' => 'taskId',
             default => null,
         };
+    }
+
+    /**
+     * Bind the request state scope to a server class.
+     *
+     * @param string $server Server class name
+     * @return static
+     */
+    public function forServer(string $server): static
+    {
+        $this->server = $server;
+        $this->scope = null;
+
+        return $this;
     }
 
     /**
@@ -226,7 +270,233 @@ class JsonRpcRequest implements Arrayable
             $arguments = [];
         }
 
-        return new Request($arguments, $this->meta());
+        $payload = $this->requestState();
+        $inputResponses = $this->inputResponses();
+
+        $sealed = is_array($payload['inputResponses'] ?? null) ? $payload['inputResponses'] : [];
+        $issued = is_array($payload['issued'] ?? null) ? $payload['issued'] : [];
+
+        $answered = array_intersect_key($inputResponses, $issued);
+
+        foreach ($answered as $key => $inputResponse) {
+            if (($issued[$key] ?? null) === 'elicitation/create') {
+                try {
+                    ElicitResponse::from(is_array($inputResponse) ? $inputResponse : []);
+                } catch (JsonRpcException $jsonRpcException) {
+                    throw new JsonRpcException($jsonRpcException->getMessage(), -32602, $this->id);
+                }
+            }
+        }
+
+        return new Request(
+            arguments: $arguments,
+            meta: $this->meta(),
+            inputResponses: $sealed + $answered,
+            state: is_array($payload['state'] ?? null) ? $payload['state'] : [],
+        );
+    }
+
+    /**
+     * Get the input responses carried by the request parameters.
+     *
+     * @return array<string, mixed>
+     * @throws \Crustum\Mcp\Exception\JsonRpcException When the member is not an object
+     */
+    private function inputResponses(): array
+    {
+        if (!array_key_exists('inputResponses', $this->params)) {
+            return [];
+        }
+
+        $inputResponses = $this->params['inputResponses'];
+
+        if (!self::isObject($inputResponses)) {
+            throw new JsonRpcException('Invalid params: The [inputResponses] member must be an object.', -32602, $this->id);
+        }
+
+        foreach ($inputResponses as $key => $inputResponse) {
+            if (!self::isObject($inputResponse)) {
+                throw new JsonRpcException("Invalid params: The [inputResponses.{$key}] member must be an object.", -32602, $this->id);
+            }
+        }
+
+        return $inputResponses;
+    }
+
+    /**
+     * Seal input responses and handler state into a request state token.
+     *
+     * @param array<array-key, mixed> $inputResponses Sealed input responses
+     * @param array<string, mixed> $state Handler state
+     * @param array<array-key, string> $issued Input request methods by key
+     * @return string
+     * @throws \JsonException
+     */
+    public function encodeRequestState(array $inputResponses, array $state = [], array $issued = []): string
+    {
+        $payload = json_encode([
+            'scope' => $this->scope(),
+            'expiresAt' => DateTime::now()->getTimestamp() + static::REQUEST_STATE_TTL,
+            'inputResponses' => $inputResponses,
+            'state' => $state,
+            'issued' => $issued,
+        ], JSON_THROW_ON_ERROR);
+
+        $cipher = Security::encrypt($payload, Security::getSalt());
+
+        return rtrim(strtr(base64_encode($cipher), '+/', '-_'), '=');
+    }
+
+    /**
+     * Decode and verify the sealed request state.
+     *
+     * @return array<string, mixed>
+     * @throws \Crustum\Mcp\Exception\JsonRpcException When the state is malformed, foreign or expired
+     */
+    private function requestState(): array
+    {
+        if (!array_key_exists('requestState', $this->params)) {
+            return [];
+        }
+
+        $requestState = $this->params['requestState'];
+
+        if (!is_string($requestState)) {
+            throw new JsonRpcException('Invalid params: The [requestState] member must be a string.', -32602, $this->id);
+        }
+
+        try {
+            $cipher = base64_decode(strtr($requestState, '-_', '+/'), true);
+
+            if (!is_string($cipher) || $cipher === '') {
+                throw new JsonException('Ciphertext is empty.');
+            }
+
+            $json = Security::decrypt($cipher, Security::getSalt());
+
+            if (!is_string($json) || $json === '') {
+                throw new JsonException('Plaintext is empty.');
+            }
+
+            $payload = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        } catch (Throwable) {
+            throw new JsonRpcException('Invalid params: The [requestState] member failed integrity verification.', -32602, $this->id);
+        }
+
+        if (!is_array($payload) || !hash_equals($this->scope(), is_string($payload['scope'] ?? null) ? $payload['scope'] : '')) {
+            throw new JsonRpcException('Invalid params: The [requestState] member was issued for a different request.', -32602, $this->id);
+        }
+
+        if (!is_int($payload['expiresAt'] ?? null) || $payload['expiresAt'] < DateTime::now()->getTimestamp()) {
+            throw new JsonRpcException('Invalid params: The [requestState] member has expired.', -32602, $this->id);
+        }
+
+        return $payload;
+    }
+
+    /**
+     * Compute the scope hash binding a request state to this request.
+     *
+     * @return string
+     * @throws \JsonException
+     */
+    private function scope(): string
+    {
+        if ($this->scope !== null) {
+            return $this->scope;
+        }
+
+        $arguments = $this->get('arguments');
+
+        return $this->scope = hash('sha256', json_encode([
+            $this->server,
+            $this->method,
+            $this->get('name'),
+            $this->get('uri'),
+            self::canonicalize(is_array($arguments) ? $arguments : []),
+            $this->scopeUserId(),
+            $this->scopeClientId(),
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * Resolve the identity bound to the current dispatch, when any.
+     *
+     * @return mixed
+     */
+    private function scopeIdentity(): mixed
+    {
+        $container = ContainerRegistry::getInstance();
+
+        if ($container->has(McpContainerBindings::REQUEST)) {
+            $bound = $container->get(McpContainerBindings::REQUEST);
+
+            if ($bound instanceof Request) {
+                return $bound->getIdentity();
+            }
+        }
+
+        $httpRequest = McpRequestBuilder::httpRequest();
+
+        return $httpRequest?->getAttribute('identity');
+    }
+
+    /**
+     * Resolve the principal identifier for the request-state scope.
+     *
+     * @return string|null
+     */
+    private function scopeUserId(): ?string
+    {
+        $identity = $this->scopeIdentity();
+
+        if (is_object($identity) && method_exists($identity, 'getIdentifier')) {
+            $identifier = $identity->getIdentifier();
+
+            return is_scalar($identifier) ? (string)$identifier : null;
+        }
+
+        if (is_array($identity)) {
+            $identifier = $identity['id'] ?? null;
+
+            return is_scalar($identifier) ? (string)$identifier : null;
+        }
+
+        return is_scalar($identity) ? (string)$identity : null;
+    }
+
+    /**
+     * Resolve the OAuth client identifier for the request-state scope.
+     *
+     * @return string|null
+     */
+    private function scopeClientId(): ?string
+    {
+        $identity = $this->scopeIdentity();
+        $token = null;
+
+        if (is_object($identity) && method_exists($identity, 'token')) {
+            $token = $identity->token();
+        } elseif (is_array($identity)) {
+            $token = $identity['token'] ?? $identity;
+        }
+
+        $clientId = is_array($token) ? ($token['client_id'] ?? null) : ($token->client_id ?? null);
+
+        return is_scalar($clientId) ? (string)$clientId : null;
+    }
+
+    /**
+     * Recursively sort argument keys for stable scope hashing.
+     *
+     * @param array<array-key, mixed> $arguments Request arguments
+     * @return array<array-key, mixed>
+     */
+    private static function canonicalize(array $arguments): array
+    {
+        ksort($arguments);
+
+        return array_map(static fn(mixed $value): mixed => is_array($value) ? self::canonicalize($value) : $value, $arguments);
     }
 
     /**

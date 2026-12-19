@@ -84,6 +84,8 @@ class OAuthClient
         $clientSecret = $this->config->clientSecret;
         $redirectUri = $this->config->redirectUri ?? throw new OAuthException('A redirect URI is required.');
 
+        $tokenAuthMethod = null;
+
         if ($clientId === null) {
             $registration = $this->usesClientIdMetadataDocument($metadata)
                 ? new ClientRegistration(clientId: (string)$this->clientIdMetadataUrl)
@@ -91,8 +93,11 @@ class OAuthClient
 
             $clientId = $registration->clientId;
             $clientSecret = $registration->clientSecret;
+            $tokenAuthMethod = $registration->tokenEndpointAuthMethod;
         }
 
+        $scope = $this->authorizationScope();
+        $resource = $this->resourceIdentifier();
         $pkce = Pkce::generate();
         $state = bin2hex(random_bytes(20));
 
@@ -102,9 +107,11 @@ class OAuthClient
             'client_id' => $clientId,
             'client_secret' => $clientSecret,
             'token_endpoint' => $metadata->tokenEndpoint,
-            'token_auth_method' => $this->resolveTokenAuthMethod($metadata, $clientSecret)->value,
+            'token_auth_method' => ($tokenAuthMethod ?? $this->resolveTokenAuthMethod($metadata, $clientSecret))->value,
             'redirect_uri' => $redirectUri,
             'return_to' => $returnTo,
+            'scope' => $scope,
+            'resource' => $resource,
             'issuer' => $metadata->issuer,
             'iss_supported' => $metadata->authorizationResponseIssParameterSupported,
         ]);
@@ -116,8 +123,8 @@ class OAuthClient
             'state' => $state,
             'code_challenge' => $pkce->challenge,
             'code_challenge_method' => 'S256',
-            'scope' => $this->resolveScope(),
-            'resource' => $this->resourceUrl,
+            'scope' => $scope,
+            'resource' => $resource,
         ], static fn(mixed $value): bool => $value !== null && $value !== ''));
 
         return (new Response(['status' => 302, 'charset' => 'UTF-8']))
@@ -142,7 +149,7 @@ class OAuthClient
             [
                 'grant_type' => 'client_credentials',
                 'scope' => $this->resolveScope(),
-                'resource' => $this->resourceUrl,
+                'resource' => $this->resourceIdentifier(),
             ],
             $this->config->clientId,
             $this->config->clientSecret,
@@ -196,6 +203,7 @@ class OAuthClient
      * @param string $refreshToken Refresh token
      * @param string|null $clientId OAuth client identifier
      * @param string|null $clientSecret OAuth client secret
+     * @param \Crustum\Mcp\Client\OAuth\Enums\TokenEndpointAuthMethod|null $authMethod Token endpoint auth method the previous token used
      * @return \Crustum\Mcp\Client\OAuth\TokenSet
      */
     public function refreshCredentials(
@@ -204,27 +212,30 @@ class OAuthClient
         ?string $clientId = null,
         #[SensitiveParameter]
         ?string $clientSecret = null,
+        ?TokenEndpointAuthMethod $authMethod = null,
     ): TokenSet {
         $discovered = $this->discover();
 
         $clientId ??= $this->config->clientId;
         $clientSecret ??= $this->config->clientSecret;
+        $authMethod ??= $this->resolveTokenAuthMethod($discovered->server, $clientSecret);
 
         $token = $this->requestToken(
             $discovered->server->tokenEndpoint,
             [
                 'grant_type' => 'refresh_token',
                 'refresh_token' => $refreshToken,
-                'scope' => $this->resolveScope(),
-                'resource' => $this->resourceUrl,
+                'scope' => $this->config->scope,
+                'resource' => $this->resourceIdentifier(),
             ],
             $clientId,
             $clientSecret,
-            $this->resolveTokenAuthMethod($discovered->server, $clientSecret),
+            $authMethod,
         );
 
         $token->clientId = $clientId;
         $token->clientSecret = $clientSecret;
+        $token->tokenEndpointAuthMethod = $authMethod;
 
         return $token;
     }
@@ -271,6 +282,8 @@ class OAuthClient
 
         $this->discovery->requireFetchable($tokenEndpoint, $this->resourceUrl);
 
+        $authMethod = TokenEndpointAuthMethod::tryFrom((string)($stored['token_auth_method'] ?? '')) ?? TokenEndpointAuthMethod::ClientSecretPost;
+
         $token = $this->requestToken(
             $tokenEndpoint,
             [
@@ -278,15 +291,20 @@ class OAuthClient
                 'code' => $code,
                 'redirect_uri' => (string)$stored['redirect_uri'],
                 'code_verifier' => (string)$stored['verifier'],
-                'resource' => $this->resourceUrl,
+                'resource' => is_string($stored['resource'] ?? null) ? $stored['resource'] : $this->resourceUrl,
             ],
             $clientId,
             $clientSecret,
-            TokenEndpointAuthMethod::tryFrom((string)($stored['token_auth_method'] ?? '')) ?? TokenEndpointAuthMethod::ClientSecretPost,
+            $authMethod,
         );
 
         $token->clientId = $clientId;
         $token->clientSecret = $clientSecret;
+        $token->tokenEndpointAuthMethod = $authMethod;
+
+        if (is_string($stored['scope'] ?? null) && $stored['scope'] !== '') {
+            $session->write($this->requestedScopeSessionKey(), $stored['scope']);
+        }
 
         return $token;
     }
@@ -353,7 +371,7 @@ class OAuthClient
         return (new DynamicClientRegistration($this->discovery))->register(
             $metadata->registrationEndpoint,
             $redirectUri,
-            $this->resolveScope(),
+            $this->authorizationScope(),
             applicationType: $this->applicationType($redirectUri),
             tokenEndpointAuthMethod: $this->resolveTokenAuthMethod($metadata, 'confidential'),
         );
@@ -454,11 +472,62 @@ class OAuthClient
      */
     protected function resolveScope(): ?string
     {
+        $supported = trim(implode(' ', $this->discover()->scopesSupported));
+
         if ($this->challengeScope !== null && $this->challengeScope !== '') {
             return $this->challengeScope;
         }
 
-        return $this->config->scope ?? 'mcp:use';
+        if ($this->config->scope !== null && $this->config->scope !== '') {
+            return $this->config->scope;
+        }
+
+        return $supported !== '' ? $supported : 'mcp:use';
+    }
+
+    /**
+     * Resolve the OAuth scope to request for the authorization redirect.
+     *
+     * Merges a stepped-up challenge scope with the previously requested one
+     * and advertises offline access when the server supports it.
+     *
+     * @return string|null
+     */
+    protected function authorizationScope(): ?string
+    {
+        $scopes = $this->splitScope($this->resolveScope());
+
+        if ($this->challengeScope !== null && $this->challengeScope !== '') {
+            $requested = $this->session?->read($this->requestedScopeSessionKey());
+            $scopes = [...$this->splitScope(is_string($requested) ? $requested : null), ...$scopes];
+        }
+
+        if ($scopes !== [] && ($this->config->scope === null || $this->config->scope === '') && in_array('offline_access', $this->discover()->server->scopesSupported, true)) {
+            $scopes[] = 'offline_access';
+        }
+
+        return $scopes === [] ? null : implode(' ', array_unique($scopes));
+    }
+
+    /**
+     * Split a scope string into scope names.
+     *
+     * @param string|null $scope Scope string
+     * @return array<int, string>
+     */
+    protected function splitScope(?string $scope): array
+    {
+        return preg_split('/\s+/', $scope ?? '', -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    }
+
+    /**
+     * Resolve the protected resource identifier for token requests.
+     *
+     * @return string
+     */
+    protected function resourceIdentifier(): string
+    {
+        return $this->discover()->resource ?? $this->resourceUrl;
     }
 
     /**
@@ -537,6 +606,16 @@ class OAuthClient
     protected function sessionKey(): string
     {
         return 'mcp.oauth.' . sha1($this->resourceUrl);
+    }
+
+    /**
+     * Get the session key used to store the previously requested OAuth scope.
+     *
+     * @return string
+     */
+    protected function requestedScopeSessionKey(): string
+    {
+        return 'mcp.oauth.requested-scope.' . sha1($this->resourceUrl);
     }
 
     /**

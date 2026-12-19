@@ -15,6 +15,7 @@ require_once $base . '/vendor/cakephp/cakephp/src/functions.php';
 use Cake\Cache\Cache;
 use Cake\Core\Configure;
 use Cake\Http\ServerRequest;
+use Cake\Utility\Security;
 use Crustum\Mcp\Server\Conformance\ConformanceServer;
 use Crustum\Mcp\Server\ContainerInvoker;
 use Crustum\Mcp\Server\Middleware\ValidateMcpHeaders;
@@ -24,6 +25,7 @@ use Crustum\Mcp\Support\ContainerRegistry;
 
 Configure::write('App.encoding', 'UTF-8');
 Configure::write('debug', true);
+Security::setSalt('mcp-test-salt-mcp-test-salt-1234');
 
 $conformanceCachePath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'mcp_conformance_cache' . DIRECTORY_SEPARATOR;
 
@@ -66,6 +68,14 @@ $environment = [
     'HTTP_MCP_METHOD' => $_SERVER['HTTP_MCP_METHOD'] ?? '',
     'HTTP_MCP_NAME' => $_SERVER['HTTP_MCP_NAME'] ?? '',
 ];
+
+foreach ($_SERVER as $key => $value) {
+    if (!is_string($key) || !str_starts_with($key, 'HTTP_')) {
+        continue;
+    }
+
+    $environment[$key] ??= $value;
+}
 
 if (isset($_SERVER['HTTP_ORIGIN'])) {
     $environment['HTTP_ORIGIN'] = $_SERVER['HTTP_ORIGIN'];
