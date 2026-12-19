@@ -14,83 +14,18 @@ permissions:
   contents: read
 
 jobs:
-  testsuite:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - php-version: '8.2'
-            dependencies: lowest
-          - php-version: '8.3'
-            dependencies: highest
-          - php-version: '8.4'
-            dependencies: highest
-          - php-version: '8.5'
-            dependencies: highest
+  tests:
+    uses: Crustum/.github/.github/workflows/testsuite-with-db.yml@v1
+    with:
+      php-versions: '["8.4", "8.5", "8.6"]'
+      db-types: '["sqlite"]'
+      test-cmd: 'vendor/bin/pest --compact'
+      coverage-php: '8.4'
+      coverage-db: 'sqlite'
+    secrets: inherit
 
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: ${{ matrix.php-version }}
-        extensions: mbstring, intl
-        coverage: pcov
-        ini-values: zend.assertions = 1, pcov.directory = src
-
-    - name: Cache composer dependencies
-      uses: actions/cache@v6
-      with:
-        path: ~/.composer/cache
-        key: ${{ runner.os }}-composer-${{ hashFiles('composer.json') }}
-
-    - name: composer install
-      run: |
-        if [[ "${{ matrix.dependencies }}" == 'lowest' ]]; then
-          composer update --prefer-lowest --prefer-stable --prefer-dist --no-progress
-        else
-          composer install --prefer-dist --no-progress
-        fi
-
-    - name: Run Pest with coverage
-      if: matrix.php-version == '8.2'
-      run: vendor/bin/pest --coverage --coverage-clover=coverage.xml
-
-    - name: Run Pest
-      if: matrix.php-version != '8.2'
-      run: vendor/bin/pest
-
-    - name: Submit code coverage
-      if: matrix.php-version == '8.2'
-      uses: codecov/codecov-action@v7
-
-  cs-stan:
-    name: Coding Standard & Static Analysis
-    runs-on: ubuntu-latest
-
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: '8.2'
-        extensions: mbstring, intl
-        coverage: none
-
-    - name: Cache composer dependencies
-      uses: actions/cache@v6
-      with:
-        path: ~/.composer/cache
-        key: ${{ runner.os }}-composer-${{ hashFiles('composer.json') }}
-
-    - name: composer install
-      run: composer install --prefer-dist --no-progress
-
-    - name: Run PHP CodeSniffer
-      run: composer cs-check
-
-    - name: Run phpstan
-      run: composer stan
+  cs:
+    uses: Crustum/.github/.github/workflows/cs-stan.yml@v1
+    with:
+      php: '8.4'
+    secrets: inherit
